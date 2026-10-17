@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -994,6 +995,42 @@ class StopOnRegex(StoppingCriteria):
                                                                                
 
 
+# --- repro patch: ablation controls (all off unless the env vars are set) ---
+#   VW_ZERO_INJECT=1        judger だけを走らせ、注入なし (= gate 0、白い画像そのもの)。前段は回さない。
+#   VW_MEM_DUMP_DIR=<dir>   通常の VW を回し、judger に渡る memory を <dir>/<key>.pt に保存する。
+#   VW_DUMP_ONLY=1          (DUMP と併用) 保存したら judger を回さず空文字を返す。
+#   VW_MEM_LOAD_DIR=<dir>   前段を回さず、保存済み memory を judger に渡す。
+#   VW_MEM_SHUFFLE_SEED=<n> (LOAD と併用) 別の問題の memory を渡す (Sattolo の巡回置換で、自分自身は選ばれない)。
+#                           未設定なら自分の memory を渡す (シャッフルの対照条件)。
+#   VW_GATE_LOG=<path>      注入ごとに gate と大きさを JSONL で記録 (cond / key / role / donor も付く)。
+#   VW_INJECT_SCALE=<x>     注入 (gate * delta) を x 倍する (既定 1.0)。全ての受け手に掛かる。
+#                           VW_MEM_LOAD_DIR と併用すると judger だけ (同じ memory のまま) を縮められる。
+def _repro_inject_scale() -> float:
+    raw = os.environ.get("VW_INJECT_SCALE", "")
+    return float(raw) if raw else 1.0
+
+
+def _repro_log(rec: Dict[str, Any]) -> None:
+    path = os.environ.get("VW_GATE_LOG")
+    if path:
+        with open(path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+def _repro_question_key(question: str) -> str:
+    return hashlib.sha1(question.encode("utf-8")).hexdigest()[:16]
+
+
+def _repro_sattolo(n: int, seed: int) -> List[int]:
+    """Cyclic permutation with no fixed points (n >= 2). Uses a local RNG, so the global RNG is untouched."""
+    perm = list(range(n))
+    rng = random.Random(seed)
+    for i in range(n - 1, 0, -1):
+        j = rng.randrange(i)
+        perm[i], perm[j] = perm[j], perm[i]
+    return perm
+
+
 def _load_codec_checkpoint(path: str) -> Dict[str, Any]:
     if not path:
         raise RuntimeError("--vision_codec_path is required (inference is checkpoint-only)")
@@ -1340,11 +1377,32 @@ class VisionLatentMASMethodCODECNew:
         refiner_idx = self._get_role_model_idx("refiner", 2 if len(self.models) > 2 else critic_idx)
         judger_idx = self._get_role_model_idx("judger", len(self.models) - 1)
 
+        # --- repro patch: ablations (see the env var list above _repro_log) ---
+        key = _repro_question_key(question)
+        zero_inject = os.environ.get("VW_ZERO_INJECT", "") == "1"
+        load_dir = os.environ.get("VW_MEM_LOAD_DIR", "")
+        dump_dir = os.environ.get("VW_MEM_DUMP_DIR", "")
+        if sum(bool(x) for x in (zero_inject, load_dir, dump_dir)) > 1:
+            raise ValueError("VW_ZERO_INJECT / VW_MEM_LOAD_DIR / VW_MEM_DUMP_DIR are mutually exclusive.")
+        if zero_inject:
+            self._repro_ctx = {"cond": "zero", "key": key, "role": "judger"}
+            _repro_log({"model": self.models[judger_idx].model_name, "gate": 0.0, "inj_over_base": 0.0,
+                        **self._repro_ctx})
+            return self._run_judger_text(judger_idx, question, [])
+        if load_dir:
+            donor = self._repro_donor_key(load_dir, key)
+            judger_memory = torch.load(os.path.join(load_dir, f"{donor}.pt"), map_location="cpu")
+            cond = "self" if donor == key else "shuffle"
+            self._repro_ctx = {"cond": cond, "key": key, "donor": donor, "role": "judger"}
+            return self._run_judger_text(judger_idx, question, judger_memory)
+        self._repro_ctx = {"cond": "vw", "key": key}
+
         comm_mode = self.hier_comm_mode if str(self.mode).lower() == "hierarchical" else "chained"
         for model_idx, role in [(planner_idx, "planner"), (critic_idx, "critic"), (refiner_idx, "refiner")]:
-                                                            
-                                                                                                     
+
+
             sender_input_memory = memory if comm_mode == "chained" else []
+            self._repro_ctx = {"cond": "vw", "key": key, "role": role}
             lat = self._run_agent_latent(model_idx, role, question, sender_input_memory)
             if lat is not None and lat.numel() > 0:
                 U_ref = self._encode_latents_to_universal_ref(model_idx, lat)
@@ -1358,8 +1416,44 @@ class VisionLatentMASMethodCODECNew:
         else:
             judger_memory = self._build_judger_memory_from_senders(sender_bank)
 
+        if dump_dir:  # repro patch
+            os.makedirs(dump_dir, exist_ok=True)
+            torch.save([t.detach().float().cpu() for t in judger_memory], os.path.join(dump_dir, f"{key}.pt"))
+            with open(os.path.join(dump_dir, "manifest.jsonl"), "a") as f:
+                f.write(json.dumps({"key": key, "n_chunks": len(judger_memory),
+                                    "shapes": [list(t.shape) for t in judger_memory],
+                                    "question_head": question[:80]}) + "\n")
+            if os.environ.get("VW_DUMP_ONLY", "") == "1":
+                return ""
+
+        self._repro_ctx = {"cond": "vw", "key": key, "role": "judger"}
         final_text = self._run_judger_text(judger_idx, question, judger_memory)
         return final_text
+
+    def _repro_donor_key(self, load_dir: str, key: str) -> str:
+        """repro patch: own key, or (with VW_MEM_SHUFFLE_SEED) the key of another problem in the manifest."""
+        seed_raw = os.environ.get("VW_MEM_SHUFFLE_SEED", "")
+        if not seed_raw:
+            if not os.path.exists(os.path.join(load_dir, f"{key}.pt")):
+                raise FileNotFoundError(f"No dumped memory for this question (key={key}) in {load_dir}")
+            return key
+        cache = getattr(self, "_repro_perm_cache", None)
+        if cache is None or cache[0] != (load_dir, seed_raw):
+            keys: List[str] = []
+            with open(os.path.join(load_dir, "manifest.jsonl")) as f:
+                for line in f:
+                    k = json.loads(line)["key"]
+                    if k not in keys:
+                        keys.append(k)
+            if len(keys) < 2:
+                raise ValueError("Shuffling needs at least 2 dumped problems.")
+            perm = _repro_sattolo(len(keys), int(seed_raw))
+            cache = ((load_dir, seed_raw), {keys[i]: keys[perm[i]] for i in range(len(keys))})
+            self._repro_perm_cache = cache
+        mapping = cache[1]
+        if key not in mapping:
+            raise KeyError(f"Question key {key} is not in {load_dir}/manifest.jsonl")
+        return mapping[key]
 
     @staticmethod
     def _split_memory_chunks(U_ref: torch.Tensor) -> List[torch.Tensor]:
@@ -1537,7 +1631,7 @@ class VisionLatentMASMethodCODECNew:
                 else:
                     dlt = _resample_tokens(delta[b], len(pos)).to(device=device, dtype=emb_dtype)
                     g = gate[b].to(device=device, dtype=emb_dtype)
-                    inputs_embeds[b, pos, :] = base_img + g * dlt
+                    inputs_embeds[b, pos, :] = base_img + _repro_inject_scale() * g * dlt
 
             return {
                 "inputs_embeds": inputs_embeds,
@@ -1581,7 +1675,7 @@ class VisionLatentMASMethodCODECNew:
                 else:
                     dlt = _resample_tokens(delta[b], len(pos)).to(device=device, dtype=emb_dtype)
                     g = gate[b].to(device=device, dtype=emb_dtype)
-                    inputs_embeds[b, pos, :] = base_img + g * dlt
+                    inputs_embeds[b, pos, :] = base_img + _repro_inject_scale() * g * dlt
 
             return {
                 "inputs_embeds": inputs_embeds,
@@ -1617,14 +1711,17 @@ class VisionLatentMASMethodCODECNew:
             else:
                 dlt = _resample_tokens(delta[b], len(pos)).to(device=device, dtype=emb_dtype)
                 g = gate[b].to(device=device, dtype=emb_dtype)
-                inputs_embeds[b, pos, :] = base_img + g * dlt
+                inputs_embeds[b, pos, :] = base_img + _repro_inject_scale() * g * dlt
                 _gate_log = os.environ.get("VW_GATE_LOG")  # repro patch
                 if _gate_log:
                     _rec = {"model": wrapper.model_name, "mem_tokens": int(memory_U_ref.shape[1]),
                             "gate": float(g.float().mean()),
                             "delta_rms": float(dlt.float().pow(2).mean().sqrt()),
                             "base_rms": float(base_img.float().pow(2).mean().sqrt())}
-                    _rec["inj_over_base"] = _rec["gate"] * _rec["delta_rms"] / max(_rec["base_rms"], 1e-8)
+                    _rec["inject_scale"] = _repro_inject_scale()
+                    _rec["inj_over_base"] = (_rec["inject_scale"] * _rec["gate"] * _rec["delta_rms"]
+                                             / max(_rec["base_rms"], 1e-8))
+                    _rec.update(getattr(self, "_repro_ctx", None) or {})  # cond / key / role / donor
                     with open(_gate_log, "a") as _f:
                         _f.write(json.dumps(_rec) + "\n")
 
@@ -2186,7 +2283,13 @@ class VisionLatentMASMethodCODECNew:
             prompt_len = int(mm.get("attention_mask", torch.ones_like(mm["input_ids"])).sum(dim=1)[0].item())
             gen_ids = _extract_generated_ids(out, prompt_len)
             return tok.decode(gen_ids, skip_special_tokens=True) if tok is not None else str(gen_ids)
-        except Exception:
+        except Exception as _repro_e:
+            # repro patch: the original code silently retries WITHOUT the injected embeddings (input_ids only).
+            # Behavior is unchanged; we only make it visible.
+            print(f"[repro-patch] judger generate failed ({type(_repro_e).__name__}: {_repro_e}); "
+                  f"falling back to input_ids without injection", flush=True)
+            _repro_log({"event": "judger_fallback", "error": f"{type(_repro_e).__name__}: {_repro_e}"[:300],
+                        **(getattr(self, "_repro_ctx", None) or {})})
             out = wrapper.model.generate(
                 input_ids=mm["input_ids"],
                 attention_mask=mm.get("attention_mask"),

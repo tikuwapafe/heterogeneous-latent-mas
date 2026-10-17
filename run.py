@@ -17,23 +17,30 @@ from data import (
     load_humanevalplus,
     load_medqa
 )
-from methods.baseline import BaselineMethod
-from methods.latent_mas import LatentMASMethod
-from methods.latent_mas_hybird import LatentMASMethod as HybridLatentMASMethod
+# --- repro patch: several method modules referenced here are not included in the
+# public repository. Import them optionally so that text_mas /
+# vision_latent_mas_codec_new / vision_latent_mas_ocr can run. ---
+def _optional_import(module: str, *names: str):
+    try:
+        mod = __import__(module, fromlist=list(names))
+        return tuple(getattr(mod, n) for n in names)
+    except Exception as _e:  # ImportError (missing file) or missing vllm/sglang
+        print(f"[repro-patch] optional import skipped: {module} ({type(_e).__name__}: {_e})")
+        return tuple(None for _ in names)
+
+
+(BaselineMethod,) = _optional_import("methods.baseline", "BaselineMethod")
+(LatentMASMethod,) = _optional_import("methods.latent_mas", "LatentMASMethod")
+(HybridLatentMASMethod,) = _optional_import("methods.latent_mas_hybird", "LatentMASMethod")
 from methods import default_agents as method_default_agents
-from methods.procrustes_latent_mas import ProcrustesLatentMASMethod
+(ProcrustesLatentMASMethod,) = _optional_import("methods.procrustes_latent_mas", "ProcrustesLatentMASMethod")
 from methods.text_mas import TextMASMethod
-from methods.text_mas_c2c import TextMASC2CMethod
-# from methods.Vision_latent_mas import VisionLatentMASMethod
-# from methods.Vision_latent_mas_EX import VisionLatentMASMethodEX
-# from methods.vision_latent_mas_proto import VisionLatentMASMethodPROTO
-# from methods.vision_latent_mas_codec import VisionLatentMASMethodCodec
+(TextMASC2CMethod,) = _optional_import("methods.text_mas_c2c", "TextMASC2CMethod")
 from methods.vision_latent_mas_codec_new import VisionLatentMASMethodCODECNew
-from methods.vision_latent_mas_codec_vllm import (
-    VisionLatentMASMethodCODECVLLM,
-    VLLMMultimodalWrapper,
+(VisionLatentMASMethodCODECVLLM, VLLMMultimodalWrapper) = _optional_import(
+    "methods.vision_latent_mas_codec_vllm", "VisionLatentMASMethodCODECVLLM", "VLLMMultimodalWrapper"
 )
-from methods.vision_latent_mas_codec_sglang import VisionLatentMASMethodCODECSGLang
+(VisionLatentMASMethodCODECSGLang,) = _optional_import("methods.vision_latent_mas_codec_sglang", "VisionLatentMASMethodCODECSGLang")
 from methods.vision_latent_mas_ocr import VisionLatentMASMethodOCR
 from models import ModelWrapper, _past_length
 from utils import auto_device, extract_answer_with_meta, extract_markdown_python_block, normalize_answer, run_with_timeout, set_seed

@@ -1,0 +1,78 @@
+diff --git a/data.py b/data.py
+index 0de0417..1f7a507 100644
+--- a/data.py
++++ b/data.py
+@@ -8,7 +8,7 @@ import re
+ 
+ 
+ def load_gsm8k(split: str = "test", cache_dir: Optional[str] = None) -> Iterable[Dict]:
+-    ds = load_dataset("gsm8k", "main", split=split, cache_dir=cache_dir)
++    ds = load_dataset("openai/gsm8k", "main", split=split, cache_dir=cache_dir)
+     for item in ds:
+         question = item["question"].strip()
+         solution = item["answer"]
+diff --git a/repro/README_ja.md b/repro/README_ja.md
+index afb80bd..ce46f57 100644
+--- a/repro/README_ja.md
++++ b/repro/README_ja.md
+@@ -87,15 +87,15 @@ python repro/compare.py repro_runs/default --csv repro_runs/default/summary.csv
+ 
+ ## V100 で動かす場合の注意
+ 
+-- **PyTorch は cu124 版を入れてください**(`TORCH_INDEX=https://download.pytorch.org/whl/cu124`)。ドライバ 550 は CUDA 12.4 までの対応です。cu128 版の PyTorch は V100(sm_70)のサポートを外しているので使えません。
+-- **V100 はハードウェアで bf16 を扱えません。** このコードは backbone を bf16 で読み込むので、V100 ではエミュレーションになって遅くなります。まず `python repro/check_gpu.py` を実行して、bf16 の速度と、そもそも動くかどうかを確認してください。
++- PyTorch は、`torch.cuda.get_arch_list()` に `sm_70` が含まれていれば使えます。torch 2.8.0+cu128 には含まれているので、そのまま使えます。
++- **V100 はハードウェアで bf16 を扱えません。** `python repro/check_gpu.py` で測った例(V100-DGXS-32GB)では、fp32 が 12.6 TFLOPS、fp16 が 85.4 TFLOPS、bf16 が 9.3 TFLOPS でした。**bf16 は fp32 より遅くなります。**
+ - dtype は環境変数 `VW_TORCH_DTYPE` で切り替えられます(パッチで追加)。
+-  - `bf16`(既定): 論文と同じ数値精度。遅くても動くならこれが第一候補です。
+-  - `fp32`: 精度の面では安全です。メモリは2倍(2モデルで約18GB)ですが、32GB に収まります。
++  - `fp32`(**V100 ではこれを推奨**): bf16 より速いうえに、精度は bf16 以上です。メモリは2倍(2モデルの重みで約18GB)になりますが、32GB に収まります。
++  - `bf16`: 論文と同じ条件ですが、V100 ではいちばん遅くなります。
+   - `fp16`: 最速ですが、長い latent rollout で値があふれて NaN になるおそれがあり、論文とは条件が変わります。おすすめしません。
+-- **codec の学習・マージ・評価は、すべて同じ dtype で行ってください。** dtype を変えるときは、`TAG=fp32` のように出力先も分けてください。
+-- メモリは 32GB で(A6000 の 48GB より少ない)、2モデルを1枚の GPU に同居させても足りる見込みです。OOM が出た場合はバッチサイズを自動で下げて再試行します。
+-- 秒数は A6000 とは比べられません。速度比(TextMAS / VW)で比べてください。bf16 のエミュレーションは両方の手法に同じようにかかるので、速度比への影響は小さいはずです。ただし、生成(TextMAS 側で重い処理)と latent rollout(VW 側)とでは遅くなり方が違う可能性があります。この点は結果に注記してください。
++- **codec の学習・マージ・評価は、すべて同じ dtype で行ってください。** dtype を変えるときは、`TAG=fp32` のように出力先も分けてください。dtype が混ざった場合は、スクリプトがエラーで止めます。
++- メモリは 32GB で(A6000 の 48GB より少ない)、fp32 では KV キャッシュも2倍になります。2モデルを1枚に同居させると、バッチサイズが論文より小さくなる可能性があります(OOM が出たら自動で下げて再試行します)。きつい場合は `GPU=0,1 AGENT_DEVICES=cuda:0,cuda:1` で2モデルを別の GPU に置けます。
++- 秒数は A6000 とは比べられません。速度比(TextMAS / VW)で比べてください。ただし、dtype・GPU・バッチサイズ・モデルの置き方が論文と違うと、速度比も多少は変わります。結果を報告するときは、これらの条件を書き添えてください。
+ 
+ ## 2台目の GPU がある場合
+ 
+diff --git a/repro/run_smol_qwen.sh b/repro/run_smol_qwen.sh
+index d26d2e6..d239a9c 100755
+--- a/repro/run_smol_qwen.sh
++++ b/repro/run_smol_qwen.sh
+@@ -34,6 +34,7 @@ TOP_P="${TOP_P:-0.95}"
+ SEED="${SEED:-42}"
+ ANCHORS="${ANCHORS:-data/vision_codec_anchor_text/mixed_cose_ocr_prm800k.jsonl}"
+ TAG="${TAG:-default}"
++export VW_TORCH_DTYPE="${VW_TORCH_DTYPE:-bf16}"
+ PYTHON="${PYTHON:-python}"
+ 
+ SMOL="HuggingFaceTB/SmolVLM2-2.2B-Instruct"
+@@ -46,7 +47,7 @@ TRAIN_STEPS="${TRAIN_STEPS:-400}"
+ LATENT_STEPS="${LATENT_STEPS:-1024}"
+ 
+ if [[ "$STAGE" == "smoke" ]]; then
+-  TAG="smoke"; MAX_SAMPLES=4; TRAIN_STEPS=10
++  TAG="smoke_${VW_TORCH_DTYPE}"; MAX_SAMPLES=4; TRAIN_STEPS=10
+   TASKS="${SMOKE_TASKS:-gsm8k}"
+ fi
+ 
+@@ -56,10 +57,15 @@ CODEC_QWEN="$CKPT_DIR/codec_qwen3vl2b.pt"
+ CODEC_MERGED="$CKPT_DIR/codec_smolvlm2_qwen3vl2b_merged.pt"
+ OUT_DIR="repro_runs/$TAG"
+ mkdir -p "$CKPT_DIR" "$OUT_DIR/logs"
++# codec は backbone の dtype ごとに別物なので、混ざらないように記録してチェックする
++if [[ -f "$CKPT_DIR/DTYPE" && "$(cat "$CKPT_DIR/DTYPE")" != "$VW_TORCH_DTYPE" ]]; then
++  echo "[error] $CKPT_DIR の codec は dtype=$(cat "$CKPT_DIR/DTYPE") で作られています (今は $VW_TORCH_DTYPE)。TAG を変えてください。" >&2
++  exit 1
++fi
++echo "$VW_TORCH_DTYPE" > "$CKPT_DIR/DTYPE"
+ 
+ export CUDA_VISIBLE_DEVICES="$GPU"
+ export TOKENIZERS_PARALLELISM=false
+-export VW_TORCH_DTYPE="${VW_TORCH_DTYPE:-bf16}"
+ echo "[config] GPU=$GPU dtype=$VW_TORCH_DTYPE tag=$TAG"
+ 
+ # 論文 Table 4 の生成上限とバッチサイズ

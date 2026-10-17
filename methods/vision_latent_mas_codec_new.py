@@ -1618,6 +1618,15 @@ class VisionLatentMASMethodCODECNew:
                 dlt = _resample_tokens(delta[b], len(pos)).to(device=device, dtype=emb_dtype)
                 g = gate[b].to(device=device, dtype=emb_dtype)
                 inputs_embeds[b, pos, :] = base_img + g * dlt
+                _gate_log = os.environ.get("VW_GATE_LOG")  # repro patch
+                if _gate_log:
+                    _rec = {"model": wrapper.model_name, "mem_tokens": int(memory_U_ref.shape[1]),
+                            "gate": float(g.float().mean()),
+                            "delta_rms": float(dlt.float().pow(2).mean().sqrt()),
+                            "base_rms": float(base_img.float().pow(2).mean().sqrt())}
+                    _rec["inj_over_base"] = _rec["gate"] * _rec["delta_rms"] / max(_rec["base_rms"], 1e-8)
+                    with open(_gate_log, "a") as _f:
+                        _f.write(json.dumps(_rec) + "\n")
 
         fwd = {k: v for k, v in mm.items() if k not in ("input_ids", "pixel_values")}
         fwd["inputs_embeds"] = inputs_embeds

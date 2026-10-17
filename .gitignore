@@ -22,3 +22,11 @@ scripts/squash*
 # DS_Store files (macOS)
 .DS_Store
 
+
+# 追加
+checkpoints/
+codec_loss.csv
+codec_loss.png
+diag_cache/
+repro_runs/
+

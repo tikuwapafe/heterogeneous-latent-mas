@@ -355,6 +355,11 @@ class ModelWrapper:
                            
                                                                               
         torch_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        # repro patch: VW_TORCH_DTYPE=bf16|fp16|fp32 で backbone の dtype を上書き (V100 など bf16 非対応 GPU 向け)
+        _dt = os.environ.get("VW_TORCH_DTYPE", "").strip().lower()
+        if _dt and torch.cuda.is_available():
+            torch_dtype = {"bf16": torch.bfloat16, "bfloat16": torch.bfloat16, "fp16": torch.float16,
+                           "float16": torch.float16, "fp32": torch.float32, "float32": torch.float32}[_dt]
 
         with torch.no_grad():
             if self.is_internvl or self.is_minicpm_v:

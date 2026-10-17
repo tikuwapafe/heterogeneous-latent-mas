@@ -1,0 +1,613 @@
+diff --git a/models.py b/models.py
+index af085d7..72d4785 100644
+--- a/models.py
++++ b/models.py
+@@ -355,6 +355,11 @@ class ModelWrapper:
+                            
+                                                                               
+         torch_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
++        # repro patch: VW_TORCH_DTYPE=bf16|fp16|fp32 で backbone の dtype を上書き (V100 など bf16 非対応 GPU 向け)
++        _dt = os.environ.get("VW_TORCH_DTYPE", "").strip().lower()
++        if _dt and torch.cuda.is_available():
++            torch_dtype = {"bf16": torch.bfloat16, "bfloat16": torch.bfloat16, "fp16": torch.float16,
++                           "float16": torch.float16, "fp32": torch.float32, "float32": torch.float32}[_dt]
+ 
+         with torch.no_grad():
+             if self.is_internvl or self.is_minicpm_v:
+diff --git a/repro/README_ja.md b/repro/README_ja.md
+new file mode 100644
+index 0000000..afb80bd
+--- /dev/null
++++ b/repro/README_ja.md
+@@ -0,0 +1,110 @@
++# Vision Wormhole 再現キット(SmolVLM2 + Qwen3-VL-2B 構成)
++
++論文: *The Vision Wormhole: Latent-Space Communication in Heterogeneous Multi-Agent Systems* (arXiv:2602.15382)
++リポジトリ: https://github.com/xz-liu/heterogeneous-latent-mas (commit `f55e921`)
++
++## 再現する範囲
++
++論文 Table 1 の **P/R: SmolVLM2-2.2B, C/J: Qwen3-VL-2B** 構成で、TextMAS と Vision Wormhole (VW) を比較します。
++この構成を選んだ理由は、VW の効果が大きく出ていること、Gemma(要同意)や LFM(transformers の特定コミットが必要)を使わずに済むことです。
++
++| タスク | TextMAS | VW | ΔAcc | 速度比 |
++|---|---|---|---|---|
++| GSM8K | 64.3% (63.8s) | 74.8% (33.5s) | +10.5pp | 1.90× |
++| ARC-Easy | 88.6% (51.1s) | 92.3% (28.2s) | +3.7pp | 1.81× |
++| ARC-Challenge | 78.2% (68.5s) | 81.7% (38.2s) | +3.5pp | 1.79× |
++
++## リポジトリを調べてわかったこと(再現前に知っておくべき点)
++
++1. **公開版の `run.py` はそのままでは起動しません。** `methods/` に存在しない6モジュール(`baseline`, `latent_mas`, `procrustes_latent_mas`, `text_mas_c2c`, `vision_latent_mas_codec_vllm`, `vision_latent_mas_codec_sglang`)を import しているため、`ModuleNotFoundError` で止まります。
++   → このキットのパッチ(`repro.patch`)でこれらを「あれば読み込む」形に変えました。`text_mas` / `vision_latent_mas_codec_new` / `vision_latent_mas_ocr` は動きます。
++   → **単一エージェントのベースライン(論文 Table 6)は、コードが公開されていないため実行できません。**
++2. **学習済み codec は公開されていません。** そのため codec の学習から自分で行う必要があります。
++3. **デコード設定は論文の最新版(v3)に合わせています。** v3 の Appendix B.3 では「sampling, temperature 0.6, top-p 0.95, seed 42」になっていて、公式ランチャーが使う `run.py` の既定値と一致します(v1 には「greedy decoding」と書かれていましたが、v3 で修正されました)。v3 でも、この構成の秒数と速度比は v1 と同じです。
++   → このキットの既定値は `TEMPERATURE=0.6 TOP_P=0.95 SEED=42` です。
++   → サンプリングなので、seed を固定しても完全には同じ結果になりません。OOM でバッチサイズが変わったり、GPU や transformers のバージョンが違ったりすると、生成が変わります。数 pp のぶれは想定内です。ぶれの大きさを知りたい場合は、`SEED=1 TAG=seed1 CKPT_TAG=default STAGE=eval` のように、学習済み codec はそのままで seed だけ変えて、もう1回回してください。
++4. 時間の数値は A6000 での値です。GPU が違えば秒数は変わるので、**速度比(TextMAS 時間 / VW 時間)**で比較してください。
++
++## 手順(研究室の GPU サーバーで実行)
++
++```bash
++# 0) リポジトリを取得してパッチを当てる
++git clone https://github.com/xz-liu/heterogeneous-latent-mas.git
++cd heterogeneous-latent-mas
++git checkout f55e921
++git apply /path/to/repro.patch        # repro/ ディレクトリと run.py の修正が入る
++
++# 1) 環境構築 (CUDA のバージョンに合わせて TORCH_INDEX を変える)
++TORCH_INDEX=https://download.pytorch.org/whl/cu124 bash repro/setup_env.sh
++conda activate vwormhole
++
++# 2) スモークテスト: codec を10ステップだけ学習し、GSM8K 4問で両手法を回す (数十分)
++STAGE=smoke GPU=0 bash repro/run_smol_qwen.sh
++
++# 3) 本番: codec 学習 → マージ → 評価 (各タスク先頭200問)
++#    長時間かかるので tmux / nohup で
++mkdir -p logs
++nohup env STAGE=all GPU=0 MAX_SAMPLES=200 bash repro/run_smol_qwen.sh > logs/repro_all.log 2>&1 &
++tail -f logs/repro_all.log
++
++# 4) 集計 (途中経過でも実行可能)
++python repro/compare.py repro_runs/default --csv repro_runs/default/summary.csv
++```
++
++### 所要時間の目安(論文の 1問あたり時間 × 問題数。A6000 1枚の場合)
++
++| 段階 | 目安 |
++|---|---|
++| codec 学習 (2モデル × 400 step, rollout 1024) | 論文に記載なし。ログの進捗バーで確認 |
++| GSM8K 200問 | TextMAS 約3.5h + VW 約1.9h |
++| ARC-Easy 200問 | TextMAS 約2.8h + VW 約1.6h |
++| ARC-Challenge 200問 | TextMAS 約3.8h + VW 約2.1h |
++| **合計(200問×3タスク)** | **約16時間 + codec 学習** |
++| 参考: GSM8K 全1319問 | TextMAS 約23h + VW 約12h |
++
++200問の場合、95%信頼区間は ±5〜7pp ほどになります。論文の差(+3.5〜+10.5pp)をはっきり確認したい場合は、`MAX_SAMPLES=-1`(全問)で回してください。
++
++### よく使うオプション
++
++| 変数 | 既定値 | 説明 |
++|---|---|---|
++| `GPU` | `0` | 使う GPU |
++| `TASKS` | `gsm8k,arc_easy,arc_challenge` | 他に `gpqa,medqa,mbppplus,humanevalplus,aime2024,aime2025` |
++| `MAX_SAMPLES` | `200` | 先頭 N 問。`-1` で全問 |
++| `METHODS` | `text_mas,vision_latent_mas_codec_new` | OCR ベースラインは `vision_latent_mas_ocr` |
++| `TEMPERATURE` / `TOP_P` / `SEED` | `0.6` / `0.95` / `42` | 論文 v3 の設定。`TEMPERATURE=0` で greedy |
++| `ANCHORS` | 3000件版 | 弱教師版(Table 2)は `data/vision_codec_anchor_text/mixed_cose_ocr_prm800k_small.jsonl` と `TAG=weak` を一緒に指定 |
++| `TAG` | `default` | 出力先(`checkpoints/<TAG>`, `repro_runs/<TAG>`)の区別用 |
++
++途中で止まっても、同じコマンドをもう一度実行すれば続きから再開します(codec は既にあれば学習をスキップし、評価は `preds.jsonl` から再開)。
++
++## 出力
++
++- `checkpoints/<TAG>/` … codec(SmolVLM2、Qwen、マージ済み)
++- `repro_runs/<TAG>/<method>_<task>/preds.jsonl` … 1問ごとの予測・正誤・時間
++- `repro_runs/<TAG>/<method>_<task>/metrics.json` … 精度などのまとめ
++- `repro_runs/<TAG>/logs/` … 学習とマージのログ
++
++## V100 で動かす場合の注意
++
++- **PyTorch は cu124 版を入れてください**(`TORCH_INDEX=https://download.pytorch.org/whl/cu124`)。ドライバ 550 は CUDA 12.4 までの対応です。cu128 版の PyTorch は V100(sm_70)のサポートを外しているので使えません。
++- **V100 はハードウェアで bf16 を扱えません。** このコードは backbone を bf16 で読み込むので、V100 ではエミュレーションになって遅くなります。まず `python repro/check_gpu.py` を実行して、bf16 の速度と、そもそも動くかどうかを確認してください。
++- dtype は環境変数 `VW_TORCH_DTYPE` で切り替えられます(パッチで追加)。
++  - `bf16`(既定): 論文と同じ数値精度。遅くても動くならこれが第一候補です。
++  - `fp32`: 精度の面では安全です。メモリは2倍(2モデルで約18GB)ですが、32GB に収まります。
++  - `fp16`: 最速ですが、長い latent rollout で値があふれて NaN になるおそれがあり、論文とは条件が変わります。おすすめしません。
++- **codec の学習・マージ・評価は、すべて同じ dtype で行ってください。** dtype を変えるときは、`TAG=fp32` のように出力先も分けてください。
++- メモリは 32GB で(A6000 の 48GB より少ない)、2モデルを1枚の GPU に同居させても足りる見込みです。OOM が出た場合はバッチサイズを自動で下げて再試行します。
++- 秒数は A6000 とは比べられません。速度比(TextMAS / VW)で比べてください。bf16 のエミュレーションは両方の手法に同じようにかかるので、速度比への影響は小さいはずです。ただし、生成(TextMAS 側で重い処理)と latent rollout(VW 側)とでは遅くなり方が違う可能性があります。この点は結果に注記してください。
++
++## 2台目の GPU がある場合
++
++TextMAS と VW は独立しているので、並列に回せます。
++
++```bash
++STAGE=train GPU=0 bash repro/run_smol_qwen.sh && STAGE=merge GPU=0 bash repro/run_smol_qwen.sh
++STAGE=eval GPU=0 METHODS=text_mas bash repro/run_smol_qwen.sh &
++STAGE=eval GPU=1 METHODS=vision_latent_mas_codec_new bash repro/run_smol_qwen.sh &
++```
++
++ただし、並列で動かすと同じ GPU を取り合うことがあるので、時間の比較が目的なら1つずつ順番に回すほうが正確です。
+diff --git a/repro/check_gpu.py b/repro/check_gpu.py
+new file mode 100755
+index 0000000..4c63036
+--- /dev/null
++++ b/repro/check_gpu.py
+@@ -0,0 +1,52 @@
++#!/usr/bin/env python3
++"""GPU が bf16 / fp16 / fp32 をどれだけ速く回せるかを確認する (V100 で bf16 を使ってよいかの判断用)。
++
++usage: CUDA_VISIBLE_DEVICES=0 python repro/check_gpu.py
++"""
++import time
++
++import torch
++
++
++def bench(dtype, n=4096, iters=20):
++    a = torch.randn(n, n, device="cuda", dtype=dtype)
++    b = torch.randn(n, n, device="cuda", dtype=dtype)
++    for _ in range(3):
++        a @ b
++    torch.cuda.synchronize()
++    t = time.time()
++    for _ in range(iters):
++        a @ b
++    torch.cuda.synchronize()
++    dt = (time.time() - t) / iters
++    return 2 * n ** 3 / dt / 1e12
++
++
++def main():
++    assert torch.cuda.is_available(), "CUDA が使えません"
++    name = torch.cuda.get_device_name(0)
++    cap = torch.cuda.get_device_capability(0)
++    print(f"device: {name}  compute capability: {cap[0]}.{cap[1]}")
++    print(f"torch {torch.__version__}  cuda {torch.version.cuda}  arch_list={torch.cuda.get_arch_list()}")
++    try:
++        print("is_bf16_supported (native):", torch.cuda.is_bf16_supported(including_emulation=False))
++    except TypeError:
++        print("is_bf16_supported:", torch.cuda.is_bf16_supported())
++    for dt in (torch.float32, torch.float16, torch.bfloat16):
++        try:
++            print(f"  matmul {str(dt):15s} {bench(dt):6.1f} TFLOPS")
++        except Exception as e:  # noqa: BLE001
++            print(f"  matmul {str(dt):15s} FAILED: {type(e).__name__}: {e}")
++    # attention (SDPA) が bf16 で動くか
++    try:
++        q = torch.randn(4, 16, 1024, 128, device="cuda", dtype=torch.bfloat16)
++        torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal=True)
++        torch.cuda.synchronize()
++        print("  SDPA bf16: OK")
++    except Exception as e:  # noqa: BLE001
++        print(f"  SDPA bf16: FAILED: {type(e).__name__}: {e}")
++    print("free/total GiB:", [round(x / 2**30, 1) for x in torch.cuda.mem_get_info(0)])
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/repro/compare.py b/repro/compare.py
+new file mode 100755
+index 0000000..232b7d5
+--- /dev/null
++++ b/repro/compare.py
+@@ -0,0 +1,125 @@
++#!/usr/bin/env python3
++"""再現結果を集計し、論文の数値 (SmolVLM2 + Qwen3-VL-2B 構成) と並べて表示する。
++
++usage: python repro/compare.py repro_runs/default [--csv out.csv]
++
++- 精度   = preds.jsonl の ok の平均
++- 時間   = time_sec (バッチ実行時間 / バッチ内件数, 論文 B.3 と同じ定義) の平均
++- 速度比 = TextMAS 時間 / VW 時間
++GPU が A6000 でなければ秒数そのものは比較できないので、速度比で比べること。
++"""
++import argparse
++import json
++import math
++from pathlib import Path
++
++# 論文 Table 1 (P/R: SmolVLM2-2.2B, C/J: Qwen3-VL-2B) と Table 2 (弱教師 codec)
++PAPER = {
++    #               Text acc, Text s, VW acc, VW s,  弱教師VW acc, 弱教師VW s
++    "gsm8k":         (64.3, 63.8, 74.8, 33.5, 77.0, 25.6),
++    "arc_easy":      (88.6, 51.1, 92.3, 28.2, 91.8, 23.6),
++    "arc_challenge": (78.2, 68.5, 81.7, 38.2, 81.3, 30.4),
++    "gpqa":          (32.3, 483.3, 37.9, 225.5, 33.3, 172.5),
++    "medqa":         (44.7, 125.0, 47.0, 93.4, 49.0, 75.8),
++    "mbppplus":      (37.8, 125.6, 47.9, 79.9, 49.2, 69.4),
++    "humanevalplus": (31.1, 126.1, 40.9, 100.3, 42.7, 80.6),
++    "aime2024":      (13.3, 2806.9, 23.3, 513.3, 36.7, 389.8),
++    "aime2025":      (16.7, 1996.1, 23.3, 505.7, 23.3, 415.8),
++}
++METHOD_KEYS = {"text_mas": "text", "vision_latent_mas_codec_new": "vw"}
++
++
++def load_rows(path: Path):
++    rows = {}
++    with path.open() as f:
++        for line in f:
++            line = line.strip()
++            if not line:
++                continue
++            try:
++                r = json.loads(line)
++            except json.JSONDecodeError:
++                continue
++            rows[r.get("problem_idx")] = r  # 再開時の重複は後勝ち
++    return list(rows.values())
++
++
++def wilson(k, n, z=1.96):
++    if n == 0:
++        return (float("nan"), float("nan"))
++    p = k / n
++    d = 1 + z * z / n
++    c = (p + z * z / (2 * n)) / d
++    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
++    return (100 * (c - h), 100 * (c + h))
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("run_root")
++    ap.add_argument("--csv", default="")
++    args = ap.parse_args()
++    root = Path(args.run_root)
++
++    res = {}  # task -> key -> dict
++    for d in sorted(root.glob("*_*")):
++        p = d / "preds.jsonl"
++        if not p.is_file():
++            continue
++        for m, key in METHOD_KEYS.items():
++            if d.name.startswith(m + "_"):
++                task = d.name[len(m) + 1:]
++                rows = load_rows(p)
++                n = len(rows)
++                k = sum(1 for r in rows if r.get("ok"))
++                ts = [float(r["time_sec"]) for r in rows if r.get("time_sec") is not None]
++                unparsable = sum(1 for r in rows if r.get("prediction") in (None, ""))
++                res.setdefault(task, {})[key] = {
++                    "n": n, "acc": 100 * k / n if n else float("nan"),
++                    "ci": wilson(k, n), "time": sum(ts) / len(ts) if ts else float("nan"),
++                    "unparsable": unparsable,
++                }
++
++    if not res:
++        print(f"no preds.jsonl found under {root}")
++        return
++
++    hdr = (f"{'task':<14} {'n':>5} | {'Text acc':>9} {'(paper)':>8} | {'VW acc':>9} {'(paper)':>8} | "
++           f"{'ΔAcc':>7} {'(paper)':>8} | {'speedup':>7} {'(paper)':>8}")
++    print(hdr)
++    print("-" * len(hdr))
++    csv_lines = ["task,n,text_acc,text_acc_paper,vw_acc,vw_acc_paper,delta,delta_paper,"
++                 "text_time,vw_time,speedup,speedup_paper,text_ci_lo,text_ci_hi,vw_ci_lo,vw_ci_hi"]
++    for task in sorted(res):
++        t = res[task].get("text"); v = res[task].get("vw")
++        pp = PAPER.get(task)
++        n = max((x["n"] for x in (t, v) if x), default=0)
++        f = lambda x, k: f"{x[k]:.1f}" if x else "-"
++        delta = (v["acc"] - t["acc"]) if (t and v) else float("nan")
++        spd = (t["time"] / v["time"]) if (t and v and v["time"] > 0) else float("nan")
++        p_delta = pp[2] - pp[0] if pp else float("nan")
++        p_spd = pp[1] / pp[3] if pp else float("nan")
++        print(f"{task:<14} {n:>5} | {f(t,'acc'):>9} {pp[0] if pp else '-':>8} | {f(v,'acc'):>9} "
++              f"{pp[2] if pp else '-':>8} | {delta:>+7.1f} {p_delta:>+8.1f} | {spd:>6.2f}x {p_spd:>7.2f}x")
++        csv_lines.append(",".join(str(round(x, 3)) if isinstance(x, float) else str(x) for x in [
++            task, n, t["acc"] if t else "", pp[0] if pp else "", v["acc"] if v else "", pp[2] if pp else "",
++            delta, p_delta, t["time"] if t else "", v["time"] if v else "", spd, p_spd,
++            t["ci"][0] if t else "", t["ci"][1] if t else "", v["ci"][0] if v else "", v["ci"][1] if v else ""]))
++
++    print()
++    print("詳細 (95% Wilson 区間 / 平均 s/query / 回答抽出失敗数):")
++    for task in sorted(res):
++        for key, label in (("text", "TextMAS"), ("vw", "VW")):
++            x = res[task].get(key)
++            if x:
++                print(f"  {task:<14} {label:<7} acc={x['acc']:.1f}% [{x['ci'][0]:.1f}, {x['ci'][1]:.1f}]  "
++                      f"time={x['time']:.1f}s  unparsable={x['unparsable']}/{x['n']}")
++    print("\n注: 論文の数値は全問・A6000。サンプル数が少ないと区間が広いので、論文値が区間内に入るかで判断してください。")
++
++    if args.csv:
++        Path(args.csv).write_text("\n".join(csv_lines) + "\n")
++        print(f"wrote {args.csv}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/repro/run_smol_qwen.sh b/repro/run_smol_qwen.sh
+new file mode 100755
+index 0000000..d26d2e6
+--- /dev/null
++++ b/repro/run_smol_qwen.sh
+@@ -0,0 +1,189 @@
++#!/usr/bin/env bash
++# Vision Wormhole 再現: 構成「P/R: SmolVLM2-2.2B, C/J: Qwen3-VL-2B」(論文 Table 1 の5列目)
++#
++#   STAGE=smoke  bash repro/run_smol_qwen.sh   # 各4問だけで全経路が動くか確認 (codec は短時間学習)
++#   STAGE=train  bash repro/run_smol_qwen.sh   # 2モデル分の codec を学習 (論文設定: 400 step, rollout 1024)
++#   STAGE=merge  bash repro/run_smol_qwen.sh   # codec をマージし、アフィン整列を ridge で fit
++#   STAGE=eval   bash repro/run_smol_qwen.sh   # TextMAS と Vision Wormhole を評価
++#   STAGE=all    bash repro/run_smol_qwen.sh   # train → merge → eval
++#
++# 主な環境変数:
++#   GPU=0                       使う GPU 番号
++#   TASKS=gsm8k,arc_easy,arc_challenge
++#   MAX_SAMPLES=200             各タスクの先頭 N 問 (-1 で全問。全問は数日かかる)
++#   METHODS=text_mas,vision_latent_mas_codec_new
++#   TEMPERATURE=0.6 TOP_P=0.95  論文 v3 (B.3) の設定: sampling, temperature 0.6, top-p 0.95, seed 42
++#                               (v1 では "greedy" と書かれていた。greedy で回すなら TEMPERATURE=0)
++#   SEED=42
++#   VW_TORCH_DTYPE=bf16         backbone の dtype (bf16 = 論文どおり / fp32 / fp16)。V100 は bf16 がエミュレーションで遅い
++#   AGENT_DEVICES=cuda:0        2モデルを別 GPU に置く場合は GPU=0,1 AGENT_DEVICES=cuda:0,cuda:1
++#   ANCHORS=data/vision_codec_anchor_text/mixed_cose_ocr_prm800k.jsonl  (弱教師版は ..._small.jsonl)
++#   TAG=default                 出力ディレクトリ名の区別用
++set -euo pipefail
++
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++cd "$ROOT"
++
++STAGE="${STAGE:-all}"
++GPU="${GPU:-0}"
++TASKS="${TASKS:-gsm8k,arc_easy,arc_challenge}"
++MAX_SAMPLES="${MAX_SAMPLES:-200}"
++METHODS="${METHODS:-text_mas,vision_latent_mas_codec_new}"
++TEMPERATURE="${TEMPERATURE:-0.6}"
++TOP_P="${TOP_P:-0.95}"
++SEED="${SEED:-42}"
++ANCHORS="${ANCHORS:-data/vision_codec_anchor_text/mixed_cose_ocr_prm800k.jsonl}"
++TAG="${TAG:-default}"
++PYTHON="${PYTHON:-python}"
++
++SMOL="HuggingFaceTB/SmolVLM2-2.2B-Instruct"
++QWEN="Qwen/Qwen3-VL-2B-Thinking"
++AGENTS="$SMOL,$QWEN"                                   # index 0 = SmolVLM2, 1 = Qwen3-VL
++ROLE_MAP='{"planner":0,"critic":1,"refiner":0,"judger":1}'
++
++# 論文の設定 (Appendix B.2)
++TRAIN_STEPS="${TRAIN_STEPS:-400}"
++LATENT_STEPS="${LATENT_STEPS:-1024}"
++
++if [[ "$STAGE" == "smoke" ]]; then
++  TAG="smoke"; MAX_SAMPLES=4; TRAIN_STEPS=10
++  TASKS="${SMOKE_TASKS:-gsm8k}"
++fi
++
++CKPT_DIR="checkpoints/${CKPT_TAG:-$TAG}"   # 別 seed で評価だけやり直す時は CKPT_TAG=default
++CODEC_SMOL="$CKPT_DIR/codec_smolvlm2_2b.pt"
++CODEC_QWEN="$CKPT_DIR/codec_qwen3vl2b.pt"
++CODEC_MERGED="$CKPT_DIR/codec_smolvlm2_qwen3vl2b_merged.pt"
++OUT_DIR="repro_runs/$TAG"
++mkdir -p "$CKPT_DIR" "$OUT_DIR/logs"
++
++export CUDA_VISIBLE_DEVICES="$GPU"
++export TOKENIZERS_PARALLELISM=false
++export VW_TORCH_DTYPE="${VW_TORCH_DTYPE:-bf16}"
++echo "[config] GPU=$GPU dtype=$VW_TORCH_DTYPE tag=$TAG"
++
++# 論文 Table 4 の生成上限とバッチサイズ
++max_tokens_for() {
++  case "$1" in
++    gsm8k|arc_easy|arc_challenge) echo 2048 ;;
++    medqa|mbppplus|humanevalplus) echo 4096 ;;
++    gpqa) echo 8192 ;;
++    aime2024|aime2025) echo 20000 ;;
++    *) echo "unknown task $1" >&2; exit 1 ;;
++  esac
++}
++bs_for() {
++  local t; t=$(max_tokens_for "$1")
++  if (( t <= 2048 )); then echo 12; elif (( t <= 4096 )); then echo 8; else echo 4; fi
++}
++
++train_one() {
++  local model="$1" out="$2"
++  if [[ -f "$out" ]]; then echo "[train] skip (exists): $out"; return; fi
++  echo "[train] $model -> $out  (steps=$TRAIN_STEPS, latent_steps=$LATENT_STEPS)"
++  "$PYTHON" -u train_vision_latent_mas_codec_new.py \
++    --model_name "$model" \
++    --vision_codec_path "$out" \
++    --vision_codec_partial_ckpt_path "${out%.pt}.partial.pt" \
++    --vision_codec_anchor_texts_path "$ANCHORS" \
++    --vision_codec_dim 512 \
++    --vision_codec_tokens 1024 \
++    --vision_codec_img_tokens 256 \
++    --vision_codec_heads 8 \
++    --vision_codec_layers 6 \
++    --vision_codec_dropout 0.10 \
++    --vision_codec_train_steps "$TRAIN_STEPS" \
++    --vision_codec_train_batch_size 2 \
++    --vision_codec_train_lr 2e-4 \
++    --latent_steps "$LATENT_STEPS" \
++    --vision_codec_skip_alignment_if_single 1 \
++    --vision_codec_save_per_model 1 \
++    2>&1 | tee "$OUT_DIR/logs/train_$(basename "${out%.pt}").log"
++}
++
++do_train() {
++  train_one "$SMOL" "$CODEC_SMOL"
++  train_one "$QWEN" "$CODEC_QWEN"
++}
++
++do_merge() {
++  if [[ -f "$CODEC_MERGED" ]]; then echo "[merge] skip (exists): $CODEC_MERGED"; return; fi
++  local max_anchors=300
++  [[ "$STAGE" == "smoke" ]] && max_anchors=8
++  echo "[merge] -> $CODEC_MERGED (ref=Qwen3-VL-2B)"
++  "$PYTHON" -u merge_vision_codec_checkpoints.py \
++    --codec_paths "$CODEC_QWEN" "$CODEC_SMOL" \
++    --vision_codec_path "$CODEC_MERGED" \
++    --agent_model_names "$QWEN,$SMOL" \
++    --ref_model_name "$QWEN" \
++    --vision_codec_anchor_texts_path "$ANCHORS" \
++    --vision_codec_align_max_anchors "$max_anchors" \
++    --vision_codec_align_batch_size 2 \
++    --latent_steps "$LATENT_STEPS" \
++    2>&1 | tee "$OUT_DIR/logs/merge.log"
++}
++
++run_one() {
++  local task="$1" method="$2"
++  local mnt bs run_dir
++  mnt=$(max_tokens_for "$task"); bs=$(bs_for "$task")
++  run_dir="$OUT_DIR/${method}_${task}"
++  mkdir -p "$run_dir"
++  local extra=()
++  if [[ "$method" == "vision_latent_mas_codec_new" ]]; then
++    extra+=(--vision_codec_path "$CODEC_MERGED"
++            --vision_hier_comm_mode chained --vision_hier_join_agg concat
++            --vision_codec_dummy_image_count 1 --vision_codec_dummy_image_size 224
++            --vision_codec_decode_chunks 1)
++  fi
++  # OOM 時は論文と同じくバッチサイズを下げて再試行 (preds.jsonl から再開する)
++  for try_bs in $bs 8 4 2 1; do
++    (( try_bs > bs )) && continue
++    echo "[eval] task=$task method=$method bs=$try_bs max_new_tokens=$mnt max_samples=$MAX_SAMPLES temp=$TEMPERATURE top_p=$TOP_P seed=$SEED"
++    if "$PYTHON" -u run.py \
++        --method "$method" --task "$task" --prompt sequential \
++        --agent_model_names "$AGENTS" --role_model_map "$ROLE_MAP" \
++        --agent_devices "${AGENT_DEVICES:-cuda:0}" \
++        --max_new_tokens "$mnt" --generate_bs "$try_bs" \
++        --max_samples "$MAX_SAMPLES" \
++        --temperature "$TEMPERATURE" --top_p "$TOP_P" --seed "$SEED" \
++        --latent_steps "$LATENT_STEPS" \
++        --run_dir "$run_dir" \
++        --save_preds_jsonl --preds_jsonl_path "$run_dir/preds.jsonl" --resume_preds_jsonl 1 \
++        "${extra[@]}" \
++        > "$run_dir/run_bs${try_bs}.log" 2>&1; then
++      echo "[eval] done -> $run_dir"
++      return 0
++    fi
++    if grep -q "out of memory\|OutOfMemoryError" "$run_dir/run_bs${try_bs}.log"; then
++      echo "[eval] OOM at bs=$try_bs, retrying smaller"; continue
++    fi
++    echo "[eval] FAILED (non-OOM). see $run_dir/run_bs${try_bs}.log" >&2
++    tail -n 30 "$run_dir/run_bs${try_bs}.log" >&2
++    return 1
++  done
++  return 1
++}
++
++do_eval() {
++  IFS=',' read -r -a task_arr <<< "$TASKS"
++  IFS=',' read -r -a method_arr <<< "$METHODS"
++  for task in "${task_arr[@]}"; do
++    for method in "${method_arr[@]}"; do
++      if [[ "$method" == "vision_latent_mas_codec_new" && ! -f "$CODEC_MERGED" ]]; then
++        echo "[eval] merged codec missing: $CODEC_MERGED (run STAGE=train,merge first)" >&2; exit 1
++      fi
++      run_one "$task" "$method" || echo "[eval] continuing after failure: $task/$method"
++    done
++  done
++  "$PYTHON" repro/compare.py "$OUT_DIR"
++}
++
++case "$STAGE" in
++  smoke) do_train; do_merge; do_eval ;;
++  train) do_train ;;
++  merge) do_merge ;;
++  eval)  do_eval ;;
++  all)   do_train; do_merge; do_eval ;;
++  *) echo "unknown STAGE=$STAGE" >&2; exit 1 ;;
++esac
+diff --git a/repro/setup_env.sh b/repro/setup_env.sh
+new file mode 100755
+index 0000000..f091e80
+--- /dev/null
++++ b/repro/setup_env.sh
+@@ -0,0 +1,43 @@
++#!/usr/bin/env bash
++# Vision Wormhole 再現用の環境構築 (研究室の CUDA GPU サーバー向け)
++#   使い方:  bash repro/setup_env.sh
++# 前提: conda (または mamba) が使えること、CUDA ドライバが入っていること (nvidia-smi が動く)
++set -euo pipefail
++
++ENV_NAME="${ENV_NAME:-vwormhole}"
++PY_VER="${PY_VER:-3.11}"
++
++if ! command -v nvidia-smi >/dev/null 2>&1; then
++  echo "[warn] nvidia-smi が見つかりません。CUDA GPU のあるマシンで実行してください。" >&2
++fi
++nvidia-smi --query-gpu=name,memory.total --format=csv || true
++
++if ! conda env list | awk '{print $1}' | grep -qx "$ENV_NAME"; then
++  conda create -y -n "$ENV_NAME" "python=$PY_VER"
++fi
++# shellcheck disable=SC1091
++source "$(conda info --base)/etc/profile.d/conda.sh"
++conda activate "$ENV_NAME"
++
++python -m pip install -U pip
++# PyTorch: サーバーの CUDA に合わせて変更してください (例: cu121 / cu124 / cu128)
++TORCH_INDEX="${TORCH_INDEX:-https://download.pytorch.org/whl/cu124}"
++python -m pip install torch torchvision --index-url "$TORCH_INDEX"
++
++# README 指定は transformers==5.0.0 (SmolVLM2 / Qwen3-VL / Gemma-3 用)。
++# LFM2.5-VL を使う場合のみ README の特定コミット版に入れ替えが必要。
++python -m pip install "transformers==5.0.0" datasets accelerate einops timm tqdm \
++  num2words pillow matplotlib numpy
++
++# vLLM / bitsandbytes は今回の TextMAS / Vision Wormhole の経路では不要 (入れなくても動く)。
++
++python - <<'PY'
++import torch, transformers
++print("torch", torch.__version__, "cuda", torch.cuda.is_available(),
++      torch.cuda.get_device_name(0) if torch.cuda.is_available() else "-")
++print("transformers", transformers.__version__)
++PY
++
++echo
++echo "[next] HuggingFace からモデルとデータセットを取得するので、必要なら  huggingface-cli login  を実行してください。"
++echo "       (SmolVLM2 と Qwen3-VL-2B はゲートなし。Gemma-3 を使う場合は利用規約への同意が必要です)"
+diff --git a/run.py b/run.py
+index 14226af..58dedf2 100644
+--- a/run.py
++++ b/run.py
+@@ -17,23 +17,30 @@ from data import (
+     load_humanevalplus,
+     load_medqa
+ )
+-from methods.baseline import BaselineMethod
+-from methods.latent_mas import LatentMASMethod
+-from methods.latent_mas_hybird import LatentMASMethod as HybridLatentMASMethod
++# --- repro patch: several method modules referenced here are not included in the
++# public repository. Import them optionally so that text_mas /
++# vision_latent_mas_codec_new / vision_latent_mas_ocr can run. ---
++def _optional_import(module: str, *names: str):
++    try:
++        mod = __import__(module, fromlist=list(names))
++        return tuple(getattr(mod, n) for n in names)
++    except Exception as _e:  # ImportError (missing file) or missing vllm/sglang
++        print(f"[repro-patch] optional import skipped: {module} ({type(_e).__name__}: {_e})")
++        return tuple(None for _ in names)
++
++
++(BaselineMethod,) = _optional_import("methods.baseline", "BaselineMethod")
++(LatentMASMethod,) = _optional_import("methods.latent_mas", "LatentMASMethod")
++(HybridLatentMASMethod,) = _optional_import("methods.latent_mas_hybird", "LatentMASMethod")
+ from methods import default_agents as method_default_agents
+-from methods.procrustes_latent_mas import ProcrustesLatentMASMethod
++(ProcrustesLatentMASMethod,) = _optional_import("methods.procrustes_latent_mas", "ProcrustesLatentMASMethod")
+ from methods.text_mas import TextMASMethod
+-from methods.text_mas_c2c import TextMASC2CMethod
+-# from methods.Vision_latent_mas import VisionLatentMASMethod
+-# from methods.Vision_latent_mas_EX import VisionLatentMASMethodEX
+-# from methods.vision_latent_mas_proto import VisionLatentMASMethodPROTO
+-# from methods.vision_latent_mas_codec import VisionLatentMASMethodCodec
++(TextMASC2CMethod,) = _optional_import("methods.text_mas_c2c", "TextMASC2CMethod")
+ from methods.vision_latent_mas_codec_new import VisionLatentMASMethodCODECNew
+-from methods.vision_latent_mas_codec_vllm import (
+-    VisionLatentMASMethodCODECVLLM,
+-    VLLMMultimodalWrapper,
++(VisionLatentMASMethodCODECVLLM, VLLMMultimodalWrapper) = _optional_import(
++    "methods.vision_latent_mas_codec_vllm", "VisionLatentMASMethodCODECVLLM", "VLLMMultimodalWrapper"
+ )
+-from methods.vision_latent_mas_codec_sglang import VisionLatentMASMethodCODECSGLang
++(VisionLatentMASMethodCODECSGLang,) = _optional_import("methods.vision_latent_mas_codec_sglang", "VisionLatentMASMethodCODECSGLang")
+ from methods.vision_latent_mas_ocr import VisionLatentMASMethodOCR
+ from models import ModelWrapper, _past_length
+ from utils import auto_device, extract_answer_with_meta, extract_markdown_python_block, normalize_answer, run_with_timeout, set_seed

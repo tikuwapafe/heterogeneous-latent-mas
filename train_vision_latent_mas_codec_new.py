@@ -1787,7 +1787,10 @@ def _train_one_model(
                     f"loss={float(loss.detach().cpu()):.6f} "
                     f"mse={float(loss_mse.detach().cpu()):.6f} "
                     f"kl={float(loss_kl.detach().cpu()):.6f} "
-                    f"stats={float(loss_stats.detach().cpu()):.6f}",
+                    f"stats={float(loss_stats.detach().cpu()):.6f} "
+                    f"gate={float(gate.detach().float().mean().cpu()):.6f} "
+                    f"inj_rms={float(inj.detach().float().pow(2).mean().sqrt().cpu()):.6f} "
+                    f"base_rms={float(dummy_rms.detach().float().cpu()):.6f}",
                     flush=True,
                 )
 

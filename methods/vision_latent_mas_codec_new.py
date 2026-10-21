@@ -1005,6 +1005,16 @@ class StopOnRegex(StoppingCriteria):
 #   VW_GATE_LOG=<path>      注入ごとに gate と大きさを JSONL で記録 (cond / key / role / donor も付く)。
 #   VW_INJECT_SCALE=<x>     注入 (gate * delta) を x 倍する (既定 1.0)。全ての受け手に掛かる。
 #                           VW_MEM_LOAD_DIR と併用すると judger だけ (同じ memory のまま) を縮められる。
+#   VW_PROBE_DIR=<dir>      分析用に潜在情報を <dir>/<key>.pt に保存する (生成結果は変わらない):
+#                           送り手の潜在表現 (codec に入る直前、fp16) と logit lens の上位トークン、
+#                           各受け手への注入 (差分・gate・白い画像の埋め込み)、
+#                           judger のプロンプト末尾・画像位置の各層の内部状態と最初のトークンの logits。
+#   VW_PROBE_LENS_TOPK=<k>  logit lens で残す上位トークン数 (既定 10)
+#   VW_PROBE_IMG_LAYERS=<csv> 画像位置の内部状態をトークンごとに残す層 (既定: 0, L/4, L/2, 3L/4, L)
+def _repro_probe_dir() -> str:
+    return os.environ.get("VW_PROBE_DIR", "")
+
+
 def _repro_inject_scale() -> float:
     raw = os.environ.get("VW_INJECT_SCALE", "")
     return float(raw) if raw else 1.0
@@ -1384,17 +1394,22 @@ class VisionLatentMASMethodCODECNew:
         dump_dir = os.environ.get("VW_MEM_DUMP_DIR", "")
         if sum(bool(x) for x in (zero_inject, load_dir, dump_dir)) > 1:
             raise ValueError("VW_ZERO_INJECT / VW_MEM_LOAD_DIR / VW_MEM_DUMP_DIR are mutually exclusive.")
+        self._probe_begin(key, question)
         if zero_inject:
             self._repro_ctx = {"cond": "zero", "key": key, "role": "judger"}
             _repro_log({"model": self.models[judger_idx].model_name, "gate": 0.0, "inj_over_base": 0.0,
                         **self._repro_ctx})
-            return self._run_judger_text(judger_idx, question, [])
+            out_text = self._run_judger_text(judger_idx, question, [])
+            self._probe_flush()
+            return out_text
         if load_dir:
             donor = self._repro_donor_key(load_dir, key)
             judger_memory = torch.load(os.path.join(load_dir, f"{donor}.pt"), map_location="cpu")
             cond = "self" if donor == key else "shuffle"
             self._repro_ctx = {"cond": cond, "key": key, "donor": donor, "role": "judger"}
-            return self._run_judger_text(judger_idx, question, judger_memory)
+            out_text = self._run_judger_text(judger_idx, question, judger_memory)
+            self._probe_flush()
+            return out_text
         self._repro_ctx = {"cond": "vw", "key": key}
 
         comm_mode = self.hier_comm_mode if str(self.mode).lower() == "hierarchical" else "chained"
@@ -1404,6 +1419,7 @@ class VisionLatentMASMethodCODECNew:
             sender_input_memory = memory if comm_mode == "chained" else []
             self._repro_ctx = {"cond": "vw", "key": key, "role": role}
             lat = self._run_agent_latent(model_idx, role, question, sender_input_memory)
+            self._probe_add_sender(role, model_idx, lat)
             if lat is not None and lat.numel() > 0:
                 U_ref = self._encode_latents_to_universal_ref(model_idx, lat)
                 chunks = self._split_memory_chunks(U_ref)
@@ -1424,11 +1440,129 @@ class VisionLatentMASMethodCODECNew:
                                     "shapes": [list(t.shape) for t in judger_memory],
                                     "question_head": question[:80]}) + "\n")
             if os.environ.get("VW_DUMP_ONLY", "") == "1":
+                self._probe_flush()
                 return ""
 
         self._repro_ctx = {"cond": "vw", "key": key, "role": "judger"}
         final_text = self._run_judger_text(judger_idx, question, judger_memory)
+        self._probe_flush()
         return final_text
+
+    # ---------------- repro patch: probes for latent analysis (VW_PROBE_DIR) ----------------
+    def _probe_begin(self, key: str, question: str) -> None:
+        self._probe_rec = None
+        self._probe_lens_buf = None
+        if not _repro_probe_dir():
+            return
+        self._probe_rec = {"version": 1, "key": key, "question": question,
+                           "senders": {}, "injections": {}, "judger": None, "errors": []}
+
+    def _probe_flush(self) -> None:
+        rec = getattr(self, "_probe_rec", None)
+        d = _repro_probe_dir()
+        if rec is None or not d:
+            return
+        rec["ctx"] = dict(getattr(self, "_repro_ctx", None) or {})
+        rec["inject_scale"] = _repro_inject_scale()
+        os.makedirs(d, exist_ok=True)
+        torch.save(rec, os.path.join(d, f"{rec['key']}.pt"))
+        with open(os.path.join(d, "manifest.jsonl"), "a") as f:
+            f.write(json.dumps({"key": rec["key"], "cond": rec["ctx"].get("cond"), "donor": rec["ctx"].get("donor"),
+                                "senders": list(rec["senders"]), "injections": list(rec["injections"]),
+                                "judger": rec["judger"] is not None, "errors": len(rec["errors"]),
+                                "question_head": rec["question"][:80]}) + "\n")
+        self._probe_rec = None
+
+    def _probe_add_sender(self, role: str, model_idx: int, lat: Optional[torch.Tensor]) -> None:
+        rec = getattr(self, "_probe_rec", None)
+        if rec is None:
+            return
+        entry: Dict[str, Any] = {"model": self.models[model_idx].model_name}
+        if lat is not None and lat.numel() > 0:
+            entry["latents"] = lat.detach()[0].to(device="cpu", dtype=torch.float16)  # [T, H] codec に入る直前
+        lens = getattr(self, "_probe_lens_buf", None)
+        if lens:
+            entry["lens_ids"] = torch.stack([x[0] for x in lens]).to(torch.int32)        # [T, k]
+            entry["lens_logprob"] = torch.stack([x[1] for x in lens]).to(torch.float16)  # [T, k]
+            entry["hidden_norm"] = torch.stack([x[2] for x in lens]).to(torch.float32)   # [T]
+        self._probe_lens_buf = None
+        rec["senders"][role] = entry
+
+    def _probe_lens_step(self, wrapper: ModelWrapper, last_hidden: torch.Tensor) -> None:
+        """logit lens: 送り手の各ステップの最終層の状態を語彙に写し、上位 k トークンを残す。乱数は使わない。"""
+        if getattr(self, "_probe_rec", None) is None:
+            return
+        try:
+            head = wrapper.model.get_output_embeddings()
+            if head is None:
+                return
+            h = last_hidden[:1]
+            logits = head(h.to(head.weight.dtype)).float()
+            logp = torch.log_softmax(logits, dim=-1)
+            k = max(1, _safe_int(os.environ.get("VW_PROBE_LENS_TOPK", "10"), 10))
+            v, i = torch.topk(logp[0], k)
+            if self._probe_lens_buf is None:
+                self._probe_lens_buf = []
+            self._probe_lens_buf.append((i.cpu(), v.cpu(), h[0].float().norm().cpu()))
+        except Exception as e:  # 分析用なので、失敗しても本体は止めない
+            self._probe_rec["errors"].append(f"lens: {type(e).__name__}: {e}"[:300])
+
+    def _probe_add_injection(self, wrapper: ModelWrapper, g: Optional[torch.Tensor], dlt: Optional[torch.Tensor],
+                             base_img: torch.Tensor) -> None:
+        rec = getattr(self, "_probe_rec", None)
+        if rec is None:
+            return
+        role = (getattr(self, "_repro_ctx", None) or {}).get("role", "unknown")
+        rec["injections"][role] = {
+            "model": wrapper.model_name,
+            "gate": None if g is None else float(g.float().mean()),
+            "scale": _repro_inject_scale(),
+            # [P, H] gate と倍率をかける前の差分 (注入なしのときは None)。実際の注入 = scale * gate * delta
+            "delta": None if dlt is None else dlt.detach().to(device="cpu", dtype=torch.float16),
+            "base": base_img.detach().to(device="cpu", dtype=torch.float16),    # [P, H] 白い画像の埋め込み
+        }
+
+    @torch.no_grad()
+    def _probe_judger(self, wrapper: ModelWrapper, fwd: Dict[str, Any], input_ids: Optional[torch.Tensor],
+                      img_pos: List[int]) -> None:
+        """judger のプロンプトを生成なしで 1 回通し、内部状態と最初のトークンの logits を残す。乱数は使わない。"""
+        rec = getattr(self, "_probe_rec", None)
+        if rec is None:
+            return
+        # Qwen-VL 系はモデル内に rope_deltas を持ち、forward がそれを読み書きする。
+        # 分析用の forward が本番の generate に影響しないよう、前後で退避・復元する。
+        holders = [m for m in (wrapper.model, getattr(wrapper.model, "model", None))
+                   if m is not None and hasattr(m, "rope_deltas")]
+        saved = [(m, m.rope_deltas) for m in holders]
+        try:
+            for m in holders:
+                m.rope_deltas = None
+            out = wrapper.model(**fwd, output_hidden_states=True, use_cache=False, return_dict=True)
+            hs = _get_hidden_states_tuple(out)
+            L = len(hs) - 1
+            last = torch.stack([h[0, -1] for h in hs])                                  # [L+1, H]
+            entry: Dict[str, Any] = {
+                "model": wrapper.model_name,
+                "prompt_len": int(hs[0].shape[1]),
+                "hidden_last": last.to(device="cpu", dtype=torch.float16),
+                "first_logits": out.logits[0, -1].to(device="cpu", dtype=torch.float16),  # [V]
+                "img_pos": list(img_pos),
+            }
+            if img_pos:
+                pos = torch.tensor(img_pos, device=hs[0].device)
+                entry["hidden_img_mean"] = torch.stack([h[0, pos].float().mean(0) for h in hs]).to("cpu", torch.float16)
+                raw = os.environ.get("VW_PROBE_IMG_LAYERS", "")
+                layers = _parse_int_csv(raw) if raw else sorted({0, L // 4, L // 2, (3 * L) // 4, L})
+                layers = [l for l in layers if 0 <= l <= L]
+                entry["img_layers"] = layers
+                entry["hidden_img"] = torch.stack([hs[l][0, pos] for l in layers]).to("cpu", torch.float16)  # [len(layers), P, H]
+            rec["judger"] = entry
+        except Exception as e:  # 分析用なので、失敗しても本体は止めない
+            rec["errors"].append(f"judger_probe: {type(e).__name__}: {e}"[:300])
+            print(f"[repro-patch] judger probe failed: {type(e).__name__}: {e}", flush=True)
+        finally:
+            for m, v in saved:
+                m.rope_deltas = v
 
     def _repro_donor_key(self, load_dir: str, key: str) -> str:
         """repro patch: own key, or (with VW_MEM_SHUFFLE_SEED) the key of another problem in the manifest."""
@@ -1708,10 +1842,12 @@ class VisionLatentMASMethodCODECNew:
             base_img = _resample_tokens(dummy_tokens, len(pos)).to(device=device, dtype=emb_dtype)
             if delta is None:
                 inputs_embeds[b, pos, :] = base_img
+                self._probe_add_injection(wrapper, None, None, base_img)  # repro patch (注入なし)
             else:
                 dlt = _resample_tokens(delta[b], len(pos)).to(device=device, dtype=emb_dtype)
                 g = gate[b].to(device=device, dtype=emb_dtype)
                 inputs_embeds[b, pos, :] = base_img + _repro_inject_scale() * g * dlt
+                self._probe_add_injection(wrapper, g, dlt, base_img)  # repro patch
                 _gate_log = os.environ.get("VW_GATE_LOG")  # repro patch
                 if _gate_log:
                     _rec = {"model": wrapper.model_name, "mem_tokens": int(memory_U_ref.shape[1]),
@@ -1792,6 +1928,7 @@ class VisionLatentMASMethodCODECNew:
 
         latents: List[torch.Tensor] = []
         for _ in range(int(latent_steps)):
+            self._probe_lens_step(wrapper, last_hidden)  # repro patch (VW_PROBE_DIR のときだけ)
             latent_vec = wrapper._apply_latent_realignment(last_hidden, text_model)
             latents.append(latent_vec.detach())
 
@@ -2264,6 +2401,9 @@ class VisionLatentMASMethodCODECNew:
 
         memory_U_ref = torch.cat(memory, dim=1) if memory else None
         fwd = self._inject_memory_into_mm_inputs(model_idx, mm, memory_U_ref)
+        if getattr(self, "_probe_rec", None) is not None:  # repro patch
+            self._probe_judger(wrapper, fwd, mm.get("input_ids"),
+                               _find_image_positions(mm.get("input_ids"), tok, self.special_ids[model_idx], batch_index=0))
 
         stop_regexes = getattr(self.args, "stop_regexes", None)
         stopping = StoppingCriteriaList([StopOnRegex(tok, stop_regexes)]) if (stop_regexes and tok is not None) else None

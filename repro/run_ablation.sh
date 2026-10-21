@@ -10,13 +10,16 @@
 #     shuf  : 別の問題の memory で judger だけ回す (VW_MEM_SHUFFLE_SEED=0)
 #     zero  : 注入なしで judger だけ回す (codec に依存しないので seed 42 の時だけ)
 #     scale : SCALE=<x> を指定した時だけ、self と同じ memory で注入を x 倍
+#     shufscale : SCALE=<x> を指定した時だけ、shuf と同じ memory で注入を x 倍
 #
 # 環境変数:
 #   CKPT_S42=bf16      seed 42 の codec の CKPT_TAG (checkpoints/<これ>/)
 #   CKPT_S7=<必須>     seed 7 の codec の CKPT_TAG
 #   PREFIX=abl         出力名の接頭辞 (動作確認は PREFIX=abltest)
 #   SCALE=             例: SCALE=0.25
+#   PROBE=1            分析用の潜在情報を probe/<TAG>/<task>/<key>.pt に保存する (VW_PROBE_DIR)。生成結果は変わらない
 #   ONLY=              例: ONLY=self,shuf  (指定した条件だけ回す。dump 済みの時など)
+#                      条件名: dump self shuf zero scale shufscale
 #
 # 出力:
 #   memory : mem/<PREFIX>_s<seed>_<task>/
@@ -41,15 +44,17 @@ fi
 mem="$ROOT/mem/${pre}_s${seed}_${task}"
 
 # 呼び出し元のシェルに残った ablation 用の変数が混ざらないようにする
-unset VW_ZERO_INJECT VW_MEM_DUMP_DIR VW_DUMP_ONLY VW_MEM_LOAD_DIR VW_MEM_SHUFFLE_SEED VW_INJECT_SCALE VW_GATE_LOG
+unset VW_ZERO_INJECT VW_MEM_DUMP_DIR VW_DUMP_ONLY VW_MEM_LOAD_DIR VW_MEM_SHUFFLE_SEED VW_INJECT_SCALE VW_GATE_LOG VW_PROBE_DIR
 
 want() { [[ -z "${ONLY:-}" ]] || [[ ",$ONLY," == *",$1,"* ]]; }
 
 run() {  # run <TAG> [VAR=val ...]
   local tag="$1"; shift
-  echo "[ablation] $(date '+%F %T') start tag=$tag task=$task codec=$ckpt gpu=$gpu n=$n $*"
+  local probe=()
+  [[ "${PROBE:-0}" == "1" ]] && probe=(VW_PROBE_DIR="$ROOT/probe/$tag/$task")
+  echo "[ablation] $(date '+%F %T') start tag=$tag task=$task codec=$ckpt gpu=$gpu n=$n ${probe[*]} $*"
   env STAGE=eval METHODS=vision_latent_mas_codec_new TASKS="$task" MAX_SAMPLES="$n" GPU="$gpu" \
-      TAG="$tag" CKPT_TAG="$ckpt" VW_GATE_LOG="$ROOT/repro_runs/$tag/gate_${task}.jsonl" "$@" \
+      TAG="$tag" CKPT_TAG="$ckpt" VW_GATE_LOG="$ROOT/repro_runs/$tag/gate_${task}.jsonl" "${probe[@]}" "$@" \
       bash repro/run_smol_qwen.sh
   echo "[ablation] $(date '+%F %T') end   tag=$tag (exit $?)"
 }
@@ -75,5 +80,8 @@ if [[ "$seed" == "42" ]] && want zero; then
 fi
 if [[ -n "${SCALE:-}" ]] && want scale; then
   run "${pre}_s${seed}_scale${SCALE}" VW_MEM_LOAD_DIR="$mem" VW_INJECT_SCALE="$SCALE"
+fi
+if [[ -n "${SCALE:-}" ]] && want shufscale; then
+  run "${pre}_s${seed}_shufscale${SCALE}" VW_MEM_LOAD_DIR="$mem" VW_MEM_SHUFFLE_SEED=0 VW_INJECT_SCALE="$SCALE"
 fi
 echo "[ablation] all done: seed=$seed task=$task"

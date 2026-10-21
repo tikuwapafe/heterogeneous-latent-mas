@@ -14,6 +14,8 @@
   1. 条件ごとの表: 正答率 [Wilson 95%]、壊れた出力の割合、考え終われた割合 (</think> あり)、
      応答長の中央値、注入÷白い画像の中央値、fallback の回数
   2. McNemar 検定 (正確検定、両側)。同じ problem_idx で突き合わせる
+  acc|done% は考え終われた (</think> を含む) 問題の中での正答率。
+  正答率 ≈ think_done% × acc|done% なので、考える長さへの効果 (前者) と推論の質への効果 (後者) を分けて見られる
 """
 import argparse
 import glob
@@ -152,7 +154,7 @@ def main():
         print(f"\n######## {task} ########")
         data = {}
         print(f"{'condition':<14} {'n':>4} {'acc%':>6} {'95% CI':>14} {'degen%':>7} {'think_done%':>11} "
-              f"{'len_med':>8} {'inj/base':>8} {'fallback':>8}")
+              f"{'acc|done%':>9} {'len_med':>8} {'inj/base':>8} {'fallback':>8}")
         for name, (pat, tag) in sources.items():
             path = pat.format(task=task)
             if not os.path.exists(path):
@@ -165,13 +167,15 @@ def main():
             lo, hi = wilson(k, n)
             resp = [r.get("llm_resp") or "" for r in rows.values()]
             degen = 100 * sum(map(is_degenerate, resp)) / max(n, 1)
-            done = 100 * sum("</think>" in t for t in resp) / max(n, 1)
+            done_rows = [r for r in rows.values() if "</think>" in (r.get("llm_resp") or "")]
+            done = 100 * len(done_rows) / max(n, 1)
+            acc_done = 100 * sum(bool(r.get("ok")) for r in done_rows) / max(len(done_rows), 1)
             lmed = statistics.median(len(t) for t in resp) if resp else 0
             inj, fb = gate_summary(tag, task) if tag else (None, 0)
             inj_s = f"{inj:.2f}" if inj is not None else "-"
             warn = "  <- 問題数が足りません" if n != args.n else ""
             print(f"{name:<14} {n:>4} {100*k/max(n,1):>6.1f} {f'[{lo:.1f}, {hi:.1f}]':>14} {degen:>7.1f} "
-                  f"{done:>11.1f} {lmed:>8.0f} {inj_s:>8} {fb if tag else '-':>8}{warn}")
+                  f"{done:>11.1f} {acc_done:>9.1f} {lmed:>8.0f} {inj_s:>8} {fb if tag else '-':>8}{warn}")
 
         print(f"\nMcNemar (exact, two-sided). b = 左だけ正解, c = 右だけ正解")
         for a, b in pairs:
@@ -188,4 +192,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()sa
+    main()

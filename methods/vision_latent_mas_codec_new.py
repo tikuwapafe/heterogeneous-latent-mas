@@ -1011,6 +1011,9 @@ class StopOnRegex(StoppingCriteria):
 #                           judger のプロンプト末尾・画像位置の各層の内部状態と最初のトークンの logits。
 #   VW_PROBE_LENS_TOPK=<k>  logit lens で残す上位トークン数 (既定 10)
 #   VW_PROBE_IMG_LAYERS=<csv> 画像位置の内部状態をトークンごとに残す層 (既定: 0, L/4, L/2, 3L/4, L)
+#   送り手の rollout については、各ステップの再整列前の最終層の状態 (hidden_raw) と、
+#   ステップ 0, 1, 2, 4, ..., T-1 と rollout 後 (T) の全層の状態 (layer_hidden) も残す。
+#   白い画像の埋め込みはどの問題でも同じなので、<dir>/base_<model>_<P>.pt に 1 回だけ保存する。
 def _repro_probe_dir() -> str:
     return os.environ.get("VW_PROBE_DIR", "")
 
@@ -1452,6 +1455,7 @@ class VisionLatentMASMethodCODECNew:
     def _probe_begin(self, key: str, question: str) -> None:
         self._probe_rec = None
         self._probe_lens_buf = None
+        self._probe_layer_buf = None
         if not _repro_probe_dir():
             return
         self._probe_rec = {"version": 1, "key": key, "question": question,
@@ -1485,13 +1489,42 @@ class VisionLatentMASMethodCODECNew:
             entry["lens_ids"] = torch.stack([x[0] for x in lens]).to(torch.int32)        # [T, k]
             entry["lens_logprob"] = torch.stack([x[1] for x in lens]).to(torch.float16)  # [T, k]
             entry["hidden_norm"] = torch.stack([x[2] for x in lens]).to(torch.float32)   # [T]
+            entry["hidden_raw"] = torch.stack([x[3] for x in lens])                      # [T, H] 再整列前の最終層
+        layers = getattr(self, "_probe_layer_buf", None)
+        if layers:
+            entry["layer_steps"] = [s_ for s_, _ in layers]                               # 0, 1, 2, 4, ..., T-1, T
+            entry["layer_hidden"] = torch.stack([x for _, x in layers])                   # [len(steps), L+1, H]
         self._probe_lens_buf = None
+        self._probe_layer_buf = None
         rec["senders"][role] = entry
 
-    def _probe_lens_step(self, wrapper: ModelWrapper, last_hidden: torch.Tensor) -> None:
-        """logit lens: 送り手の各ステップの最終層の状態を語彙に写し、上位 k トークンを残す。乱数は使わない。"""
+    @staticmethod
+    def _probe_layer_steps(T: int) -> List[int]:
+        steps, p = {0, T - 1, T}, 1
+        while p < T:
+            steps.add(p)
+            p *= 2
+        return sorted(x for x in steps if 0 <= x <= T)
+
+    def _probe_layers_step(self, cur_hs: Any, step: int) -> None:
+        """全層の最後のトークンの状態を [L+1, H] で残す (選んだステップだけ)。"""
+        if getattr(self, "_probe_rec", None) is None or cur_hs is None:
+            return
+        try:
+            if getattr(self, "_probe_layer_buf", None) is None:
+                self._probe_layer_buf = []
+            self._probe_layer_buf.append((step, torch.stack([h[0, -1] for h in cur_hs]).to("cpu", torch.float16)))
+        except Exception as e:
+            self._probe_rec["errors"].append(f"layers: {type(e).__name__}: {e}"[:300])
+
+    def _probe_lens_step(self, wrapper: ModelWrapper, last_hidden: torch.Tensor, cur_hs: Any = None,
+                         step: int = 0, total: int = 0) -> None:
+        """logit lens: 送り手の各ステップの最終層の状態を語彙に写し、上位 k トークンを残す。乱数は使わない。
+        あわせて再整列前の最終層の状態と、選んだステップの全層の状態を残す。"""
         if getattr(self, "_probe_rec", None) is None:
             return
+        if total and step in self._probe_layer_steps(total):
+            self._probe_layers_step(cur_hs, step)
         try:
             head = wrapper.model.get_output_embeddings()
             if head is None:
@@ -1503,7 +1536,7 @@ class VisionLatentMASMethodCODECNew:
             v, i = torch.topk(logp[0], k)
             if self._probe_lens_buf is None:
                 self._probe_lens_buf = []
-            self._probe_lens_buf.append((i.cpu(), v.cpu(), h[0].float().norm().cpu()))
+            self._probe_lens_buf.append((i.cpu(), v.cpu(), h[0].float().norm().cpu(), h[0].to("cpu", torch.float16)))
         except Exception as e:  # 分析用なので、失敗しても本体は止めない
             self._probe_rec["errors"].append(f"lens: {type(e).__name__}: {e}"[:300])
 
@@ -1519,8 +1552,21 @@ class VisionLatentMASMethodCODECNew:
             "scale": _repro_inject_scale(),
             # [P, H] gate と倍率をかける前の差分 (注入なしのときは None)。実際の注入 = scale * gate * delta
             "delta": None if dlt is None else dlt.detach().to(device="cpu", dtype=torch.float16),
-            "base": base_img.detach().to(device="cpu", dtype=torch.float16),    # [P, H] 白い画像の埋め込み
+            "base_file": self._probe_save_base(wrapper, base_img),             # 白い画像の埋め込み [P, H] (共通)
+            "base_rms": float(base_img.float().pow(2).mean().sqrt()),
         }
+
+    def _probe_save_base(self, wrapper: ModelWrapper, base_img: torch.Tensor) -> str:
+        name = "base_" + wrapper.model_name.replace("/", "__") + f"_{int(base_img.shape[0])}.pt"
+        seen = getattr(self, "_probe_base_seen", None)
+        if seen is None:
+            seen = self._probe_base_seen = set()
+        if name not in seen:
+            d = _repro_probe_dir()
+            os.makedirs(d, exist_ok=True)
+            torch.save(base_img.detach().to("cpu", torch.float16), os.path.join(d, name))
+            seen.add(name)
+        return name
 
     @torch.no_grad()
     def _probe_judger(self, wrapper: ModelWrapper, fwd: Dict[str, Any], input_ids: Optional[torch.Tensor],
@@ -1925,10 +1971,11 @@ class VisionLatentMASMethodCODECNew:
         if not hs:
             raise RuntimeError("Model did not return hidden_states; cannot run latent rollout")
         last_hidden = hs[-1][:, -1, :]
+        cur_hs = hs  # repro patch: 今のステップの全層の状態 (probe 用)
 
         latents: List[torch.Tensor] = []
-        for _ in range(int(latent_steps)):
-            self._probe_lens_step(wrapper, last_hidden)  # repro patch (VW_PROBE_DIR のときだけ)
+        for _step in range(int(latent_steps)):
+            self._probe_lens_step(wrapper, last_hidden, cur_hs, _step, int(latent_steps))  # repro patch
             latent_vec = wrapper._apply_latent_realignment(last_hidden, text_model)
             latents.append(latent_vec.detach())
 
@@ -1956,6 +2003,9 @@ class VisionLatentMASMethodCODECNew:
             if not hs2:
                 raise RuntimeError("Model did not return hidden_states during latent rollout")
             last_hidden = hs2[-1][:, -1, :]
+            cur_hs = hs2
+        if int(latent_steps) > 0:
+            self._probe_layers_step(cur_hs, int(latent_steps))  # repro patch: rollout 後 (ステップ T) の全層
 
         latent_stack = torch.stack(latents, dim=1) if latents else torch.empty((last_hidden.shape[0], 0, last_hidden.shape[-1]), device=last_hidden.device, dtype=last_hidden.dtype)
         return past, latent_stack

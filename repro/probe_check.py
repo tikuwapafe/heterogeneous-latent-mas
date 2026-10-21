@@ -23,17 +23,23 @@ def main():
 
     man = [json.loads(l) for l in open(os.path.join(args.probe_dir, "manifest.jsonl"))]
     keys = list(dict.fromkeys(m["key"] for m in man))
+    bases = sorted(f for f in os.listdir(args.probe_dir) if f.startswith("base_"))
     n_err = sum(m["errors"] for m in man)
     size = sum(os.path.getsize(os.path.join(args.probe_dir, f"{k}.pt")) for k in keys)
     print(f"files: {len(keys)}   errors: {n_err}   total size: {size/1e6:.1f} MB ({size/1e6/max(len(keys),1):.2f} MB/問)")
+    print(f"共通の白い画像の埋め込み: {bases}")
 
     rec = torch.load(os.path.join(args.probe_dir, f"{keys[0]}.pt"), map_location="cpu", weights_only=False)
     print(f"\n例: key={rec['key']} ctx={rec['ctx']} inject_scale={rec['inject_scale']}")
     for role, e in rec["senders"].items():
-        print(f"  sender {role:<8} {e['model']:<40} " + "  ".join(f"{k}={shape(v)}" for k, v in e.items() if k != "model"))
+        print(f"  sender {role:<8} {e['model']:<40} " + "  ".join(f"{k}={shape(v)}" for k, v in e.items()
+                                                              if k not in ("model", "layer_steps")))
+        if "layer_steps" in e:
+            print(f"         layer_steps={e['layer_steps']}")
     for role, e in rec["injections"].items():
+        base = e.get("base_file") or shape(e.get("base"))
         print(f"  inject {role:<8} {e['model']:<40} gate={e['gate']} scale={e['scale']} "
-              f"delta={shape(e['delta']) if e['delta'] is not None else None} base={shape(e['base'])}")
+              f"delta={shape(e['delta']) if e['delta'] is not None else None} base={base}")
     j = rec["judger"]
     if j:
         print(f"  judger {j['model']}  prompt_len={j['prompt_len']}  img_pos={len(j['img_pos'])} 個  layers={j.get('img_layers')}")

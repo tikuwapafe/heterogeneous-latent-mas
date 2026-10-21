@@ -1010,6 +1010,8 @@ class StopOnRegex(StoppingCriteria):
 #                           各受け手への注入 (差分・gate・白い画像の埋め込み)、
 #                           judger のプロンプト末尾・画像位置の各層の内部状態と最初のトークンの logits。
 #   VW_PROBE_LENS_TOPK=<k>  logit lens で残す上位トークン数 (既定 10)
+#   VW_JUDGER_SKIP_GENERATE=1 (VW_PROBE_DIR と併用) judger の内部状態だけ保存し、生成はしない。
+#                           生成結果が別の実行で分かっている条件の取り直し用。preds の精度は無意味になる
 #   VW_PROBE_IMG_LAYERS=<csv> 画像位置の内部状態をトークンごとに残す層 (既定: 0, L/4, L/2, 3L/4, L)
 #   送り手の rollout については、各ステップの再整列前の最終層の状態 (hidden_raw) と、
 #   ステップ 0, 1, 2, 4, ..., T-1 と rollout 後 (T) の全層の状態 (layer_hidden) も残す。
@@ -2454,6 +2456,8 @@ class VisionLatentMASMethodCODECNew:
         if getattr(self, "_probe_rec", None) is not None:  # repro patch
             self._probe_judger(wrapper, fwd, mm.get("input_ids"),
                                _find_image_positions(mm.get("input_ids"), tok, self.special_ids[model_idx], batch_index=0))
+            if os.environ.get("VW_JUDGER_SKIP_GENERATE", "") == "1":
+                return ""  # repro patch: 内部状態だけ取り、生成はしない (精度は無意味)
 
         stop_regexes = getattr(self.args, "stop_regexes", None)
         stopping = StoppingCriteriaList([StopOnRegex(tok, stop_regexes)]) if (stop_regexes and tok is not None) else None

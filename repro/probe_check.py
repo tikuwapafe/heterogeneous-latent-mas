@@ -3,6 +3,7 @@
 
     python repro/probe_check.py probe/<TAG>/<task>
     python repro/probe_check.py probe/<TAG>/<task> --same <保存ありの preds.jsonl> <保存なしの preds.jsonl>
+    python repro/probe_check.py probe/<TAG>/<task> --compare probe/<別の TAG>/<task>
 """
 import argparse
 import json
@@ -19,6 +20,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("probe_dir")
     ap.add_argument("--same", nargs=2, metavar=("WITH_PROBE", "WITHOUT_PROBE"))
+    ap.add_argument("--compare", metavar="OTHER_PROBE_DIR",
+                    help="別の保存先と、同じ問題の保存内容 (judger・注入・送り手) が一致するかを比べる")
     args = ap.parse_args()
 
     man = [json.loads(l) for l in open(os.path.join(args.probe_dir, "manifest.jsonl"))]
@@ -55,6 +58,33 @@ def main():
         diff = [i for i in common if (a[i].get("llm_resp") or "") != (b[i].get("llm_resp") or "")]
         print(f"\n保存あり vs なし: {len(common)} 問を比較、応答が違う問題 {len(diff)} 問 {diff[:10]}")
 
+    if args.compare:
+        other = [json.loads(l)["key"] for l in open(os.path.join(args.compare, "manifest.jsonl"))]
+        common = [k for k in keys if k in set(other)]
+        worst = {}
+        for k in common:
+            a = torch.load(os.path.join(args.probe_dir, f"{k}.pt"), map_location="cpu", weights_only=False)
+            b = torch.load(os.path.join(args.compare, f"{k}.pt"), map_location="cpu", weights_only=False)
+            pairs = []
+            if a["judger"] and b["judger"]:
+                pairs += [(f"judger.{n}", a["judger"].get(n), b["judger"].get(n))
+                          for n in ("hidden_last", "first_logits", "hidden_img_mean", "hidden_img")]
+            for role in set(a["injections"]) & set(b["injections"]):
+                pairs.append((f"inject.{role}.delta", a["injections"][role]["delta"], b["injections"][role]["delta"]))
+            for role in set(a["senders"]) & set(b["senders"]):
+                pairs += [(f"sender.{role}.{n}", a["senders"][role].get(n), b["senders"][role].get(n))
+                          for n in ("latents", "hidden_raw", "layer_hidden")]
+            for name, x, y in pairs:
+                if torch.is_tensor(x) and torch.is_tensor(y):
+                    d = (x.float() - y.float()).abs().max().item() if x.shape == y.shape else float("inf")
+                    worst[name] = max(worst.get(name, 0.0), d)
+        print(f"\n{args.compare} と比較 ({len(common)} 問)。各項目の最大の絶対差:")
+        for name, d in sorted(worst.items()):
+            print(f"  {name:<32} {d:.3g}")
+
 
 if __name__ == "__main__":
     main()
+
+
+

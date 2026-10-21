@@ -18,6 +18,8 @@
 #   PREFIX=abl         出力名の接頭辞 (動作確認は PREFIX=abltest)
 #   SCALE=             例: SCALE=0.25
 #   PROBE=1            分析用の潜在情報を probe/<TAG>/<task>/<key>.pt に保存する (VW_PROBE_DIR)。生成結果は変わらない
+#   PROBE_ONLY=1       judger の生成を省き、内部状態の保存だけ行う (dump 以外)。生成結果が既にある条件の取り直し用。
+#                      この場合の preds.jsonl は空の回答なので、精度は既存の実行のものを使う
 #   ONLY=              例: ONLY=self,shuf  (指定した条件だけ回す。dump 済みの時など)
 #                      条件名: dump self shuf zero scale shufscale
 #
@@ -44,7 +46,7 @@ fi
 mem="$ROOT/mem/${pre}_s${seed}_${task}"
 
 # 呼び出し元のシェルに残った ablation 用の変数が混ざらないようにする
-unset VW_ZERO_INJECT VW_MEM_DUMP_DIR VW_DUMP_ONLY VW_MEM_LOAD_DIR VW_MEM_SHUFFLE_SEED VW_INJECT_SCALE VW_GATE_LOG VW_PROBE_DIR
+unset VW_ZERO_INJECT VW_MEM_DUMP_DIR VW_DUMP_ONLY VW_MEM_LOAD_DIR VW_MEM_SHUFFLE_SEED VW_INJECT_SCALE VW_GATE_LOG VW_PROBE_DIR VW_JUDGER_SKIP_GENERATE
 
 want() { [[ -z "${ONLY:-}" ]] || [[ ",$ONLY," == *",$1,"* ]]; }
 
@@ -52,6 +54,10 @@ run() {  # run <TAG> [VAR=val ...]
   local tag="$1"; shift
   local probe=()
   [[ "${PROBE:-0}" == "1" ]] && probe=(VW_PROBE_DIR="$ROOT/probe/$tag/$task")
+  # PROBE_ONLY=1: judger の生成を省き、内部状態だけ取る (dump には効かない)
+  if [[ "${PROBE_ONLY:-0}" == "1" && "$tag" != *_dump ]]; then
+    probe=(VW_PROBE_DIR="$ROOT/probe/$tag/$task" VW_JUDGER_SKIP_GENERATE=1)
+  fi
   echo "[ablation] $(date '+%F %T') start tag=$tag task=$task codec=$ckpt gpu=$gpu n=$n ${probe[*]} $*"
   env STAGE=eval METHODS=vision_latent_mas_codec_new TASKS="$task" MAX_SAMPLES="$n" GPU="$gpu" \
       TAG="$tag" CKPT_TAG="$ckpt" VW_GATE_LOG="$ROOT/repro_runs/$tag/gate_${task}.jsonl" "${probe[@]}" "$@" \

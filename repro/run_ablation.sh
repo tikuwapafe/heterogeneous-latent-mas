@@ -13,9 +13,10 @@
 #     shufscale : SCALE=<x> を指定した時だけ、shuf と同じ memory で注入を x 倍
 #
 # 環境変数:
-#   CKPT_S42=bf16      seed 42 の codec の CKPT_TAG (checkpoints/<これ>/)
-#   CKPT_S7=<必須>     seed 7 の codec の CKPT_TAG
-#   PREFIX=abl         出力名の接頭辞 (動作確認は PREFIX=abltest)
+#   PAIR=2b            受け手の Qwen3-VL のサイズ。2b は run_smol_qwen.sh、4b / 8b は run_pair.sh を使う
+#   CKPT_S42           seed 42 の codec の CKPT_TAG (checkpoints/<これ>/)。既定: 2b は bf16、4b は q4b_s42
+#   CKPT_S7            seed 7 の codec の CKPT_TAG。既定: 2b はなし (要指定)、4b は q4b_s7
+#   PREFIX             出力名の接頭辞。既定: 2b は abl、4b は abl4b (動作確認は PREFIX=abltest など)
 #   SCALE=             例: SCALE=0.25
 #   PROBE=1            分析用の潜在情報を probe/<TAG>/<task>/<key>.pt に保存する (VW_PROBE_DIR)。生成結果は変わらない
 #   PROBE_ONLY=1       judger の生成を省き、内部状態の保存だけ行う (dump 以外)。生成結果が既にある条件の取り直し用。
@@ -34,14 +35,23 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 seed="${1:?codec seed (42|7)}"; task="${2:?task}"; gpu="${3:?GPU}"; n="${4:-200}"
-pre="${PREFIX:-abl}"
+# ペア: 2b は従来どおり run_smol_qwen.sh、4b / 8b は run_pair.sh (QWEN_SIZE) を使う
+PAIR="${PAIR:-2b}"
+case "$PAIR" in
+  2b)    script="repro/run_smol_qwen.sh"; def42="bf16";       def7="";             defpre="abl" ;;
+  4b|8b) script="repro/run_pair.sh";      def42="q${PAIR}_s42"; def7="q${PAIR}_s7"; defpre="abl${PAIR}" ;;
+  *)     echo "PAIR must be 2b|4b|8b" >&2; exit 1 ;;
+esac
+merged="codec_smolvlm2_qwen3vl${PAIR}_merged.pt"
+pre="${PREFIX:-$defpre}"
 case "$seed" in
-  42) ckpt="${CKPT_S42:-bf16}" ;;
-  7)  ckpt="${CKPT_S7:?CKPT_S7 (seed 7 の codec の CKPT_TAG) を指定してください}" ;;
+  42) ckpt="${CKPT_S42:-$def42}" ;;
+  7)  ckpt="${CKPT_S7:-$def7}"
+      [[ -n "$ckpt" ]] || { echo "CKPT_S7 (seed 7 の codec の CKPT_TAG) を指定してください" >&2; exit 1; } ;;
   *)  echo "seed must be 42 or 7" >&2; exit 1 ;;
 esac
-if [[ ! -f "checkpoints/$ckpt/codec_smolvlm2_qwen3vl2b_merged.pt" ]]; then
-  echo "[ablation] codec が見つかりません: checkpoints/$ckpt/codec_smolvlm2_qwen3vl2b_merged.pt" >&2; exit 1
+if [[ ! -f "checkpoints/$ckpt/$merged" ]]; then
+  echo "[ablation] codec が見つかりません: checkpoints/$ckpt/$merged" >&2; exit 1
 fi
 mem="$ROOT/mem/${pre}_s${seed}_${task}"
 
@@ -58,10 +68,10 @@ run() {  # run <TAG> [VAR=val ...]
   if [[ "${PROBE_ONLY:-0}" == "1" && "$tag" != *_dump ]]; then
     probe=(VW_PROBE_DIR="$ROOT/probe/$tag/$task" VW_JUDGER_SKIP_GENERATE=1)
   fi
-  echo "[ablation] $(date '+%F %T') start tag=$tag task=$task codec=$ckpt gpu=$gpu n=$n ${probe[*]} $*"
+  echo "[ablation] $(date '+%F %T') start pair=$PAIR tag=$tag task=$task codec=$ckpt gpu=$gpu n=$n ${probe[*]} $*"
   env STAGE=eval METHODS=vision_latent_mas_codec_new TASKS="$task" MAX_SAMPLES="$n" GPU="$gpu" \
-      TAG="$tag" CKPT_TAG="$ckpt" VW_GATE_LOG="$ROOT/repro_runs/$tag/gate_${task}.jsonl" "${probe[@]}" "$@" \
-      bash repro/run_smol_qwen.sh
+      TAG="$tag" CKPT_TAG="$ckpt" QWEN_SIZE="$PAIR" VW_GATE_LOG="$ROOT/repro_runs/$tag/gate_${task}.jsonl" "${probe[@]}" "$@" \
+      bash "$script"
   echo "[ablation] $(date '+%F %T') end   tag=$tag (exit $?)"
 }
 

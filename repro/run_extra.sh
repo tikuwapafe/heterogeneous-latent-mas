@@ -5,6 +5,8 @@
 #   bash repro/run_extra.sh budget single <GPU> [生成上限=4096]   # Qwen 単体
 #   bash repro/run_extra.sh budget zero   <GPU> [生成上限=4096]   # 注入なし (judger のみ)
 #   bash repro/run_extra.sh budget self   <GPU> [生成上限=4096]   # 元の VW と同じ入力 (dump 済みの memory、judger のみ)
+#   bash repro/run_extra.sh budget textmas <GPU> [生成上限=4096]  # TextMAS (SmolVLM2 + Qwen3-VL-2B)。
+#        TextMAS では生成上限が judger だけでなく planner・critic・refiner にもかかる (論文の Task cap と同じ扱い)
 #
 # 実験 2: 大きい Qwen3-VL-Thinking の単体で、考え終われた割合を測る (codec 不要)
 #   bash repro/run_extra.sh size 4b gsm8k    <GPU>
@@ -88,7 +90,12 @@ case "$mode" in
           --vision_hier_comm_mode chained --vision_hier_join_agg concat \
           --vision_codec_dummy_image_count 1 --vision_codec_dummy_image_size 224 \
           --vision_codec_decode_chunks 1 ;;
-      *) echo "cond must be single|zero|self" >&2; exit 1 ;;
+      textmas)
+        run_with_retry "$out/text_mas_gsm8k" 8 \
+          --method text_mas --task gsm8k --prompt sequential \
+          --agent_model_names "$SMOL,$QWEN2B" --role_model_map '{"planner":0,"critic":1,"refiner":0,"judger":1}' \
+          --agent_devices cuda:0 --max_new_tokens "$mnt" --latent_steps 1024 ;;
+      *) echo "cond must be single|zero|self|textmas" >&2; exit 1 ;;
     esac ;;
   size)
     size="${2:?4b|8b}"; task="${3:?task}"; gpu="${4:?GPU}"

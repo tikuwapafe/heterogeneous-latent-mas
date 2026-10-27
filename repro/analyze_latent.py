@@ -40,6 +40,7 @@ from collections import defaultdict
 import torch
 
 VW = "vision_latent_mas_codec_new"
+CHOICE_TASKS = {"arc_easy", "arc_challenge", "medqa", "gpqa"}
 ROLES = ["planner", "critic", "refiner"]
 
 
@@ -86,12 +87,24 @@ def make_labels(task, zero_preds, self_preds, keys):
             labels["zero_ok"][k] = int(bool(z.get("ok")))
         if s is not None:
             labels["self_ok"][k] = int(bool(s.get("ok")))
+        if task in CHOICE_TASKS and z is not None:
+            g = str(z.get("gold", "")).strip().lower()
+            if len(g) == 1 and g.isalpha():
+                labels["ans_choice"][k] = ord(g) - ord("a")              # 正解の選択肢 (a=0, b=1, ...)
         if task == "gsm8k" and z is not None:
             v = parse_number(z.get("gold"))
             if v is not None:
                 digits = len(str(int(abs(v)))) if abs(v) >= 1 else 1
                 labels["ans_digits"][k] = min(digits, 4) - 1          # 1 桁 / 2 桁 / 3 桁 / 4 桁以上
                 labels["ans_parity"][k] = int(abs(int(v)) % 2)          # 偶奇 (問題文からは直接読めない)
+    # 選択肢: 数が少なすぎるクラス (例: 5 択の e) は交差検証できないので除き、番号を詰める
+    if "ans_choice" in labels:
+        cnt = defaultdict(int)
+        for v in labels["ans_choice"].values():
+            cnt[v] += 1
+        keep = sorted(c for c, n in cnt.items() if n >= 10)
+        remap = {c: i for i, c in enumerate(keep)}
+        labels["ans_choice"] = {k: remap[v] for k, v in labels["ans_choice"].items() if v in remap}
     return labels
 
 
@@ -278,9 +291,22 @@ def collect_judger(cond_dirs, keys):
     return out
 
 
-def stack(fdict, keys):
+_SHAPE_WARNED = set()
+
+
+def stack(fdict, keys, name=""):
+    """問題ごとの特徴を積む。形が揃っていない特徴 (例: トークン数が問題で違う) は、
+    比べられない特徴になるので飛ばして警告する。"""
     ks = [k for k in keys if k in fdict]
-    return ks, (torch.stack([fdict[k] for k in ks]) if ks else None)
+    if not ks:
+        return ks, None
+    shapes = {tuple(fdict[k].shape) for k in ks}
+    if len(shapes) > 1:
+        if name not in _SHAPE_WARNED:
+            print(f"[analyze][warn] {name}: 問題によって形が違うので飛ばします {sorted(shapes)[:4]}", flush=True)
+            _SHAPE_WARNED.add(name)
+        return ks, None
+    return ks, torch.stack([fdict[k] for k in ks])
 
 
 # ----------------------------------------------------------------------------- 分析本体
@@ -322,9 +348,9 @@ def run_presence(feats, judger, labels, keys, n_perm, report, res, layer_null=0)
         for name, kind in stages + [(n, "judger") for n, _ in jstages]:
             if kind == "judger":
                 cond = name.split(".")[1]
-                ks, X = stack(judger[cond]["last"], ks_lab)
+                ks, X = stack(judger[cond]["last"], ks_lab, name)
             else:
-                ks, X = stack(feats[name], ks_lab)
+                ks, X = stack(feats[name], ks_lab, name)
             if X is None or len(ks) < 20:
                 continue
             if kind == "vec":
@@ -641,6 +667,7 @@ def main():
     report.append("読めた段階: " + ", ".join(sorted(feats)) + " / judger: " + ", ".join(sorted(judger)))
 
     labels = make_labels(t, pz, ps, keys)
+    report.append("ラベル: " + ", ".join(f"{n} ({len(v)} 問)" for n, v in labels.items()))
     res = {"task": t, "prefix": p, "seed": s, "n": len(keys)}
     print("[analyze] probes (① ②) ...", flush=True)
     run_presence(feats, judger, labels, keys, args.n_perm, report, res, layer_null=args.layer_null)

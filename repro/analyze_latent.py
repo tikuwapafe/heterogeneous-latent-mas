@@ -175,6 +175,37 @@ def probe(X, y, n_cls=None, k=5, seed=0, alphas=(1.0, 10.0, 100.0, 1000.0), pca_
 
 
 # ----------------------------------------------------------------------------- 特徴の集め方
+_TOKPROJ = {}
+
+
+def tokproj(x, k=64, seed=1234):
+    """[T, D] を、トークン方向だけランダム射影して [k, D] にし、平らにする。
+    平均と違い、位置ごとに違う情報を (近似的に) 残す。射影は T ごとに固定なので、問題の間で比べられる。"""
+    x = x.float().reshape(-1, x.shape[-1])
+    T = x.shape[0]
+    if T <= k:
+        return x.flatten()
+    if T not in _TOKPROJ:
+        g = torch.Generator().manual_seed(seed + T)
+        _TOKPROJ[T] = torch.randn(T, k, generator=g) / math.sqrt(k)
+    return (_TOKPROJ[T].T @ x).flatten()
+
+
+def reduce_dim(X, out=2048, seed=4321, block=8192):
+    """高次元の特徴を、各次元を標準化したうえでランダム射影して out 次元にする (ラベルは使わない)。
+    射影行列はブロックごとに種から作り直すので、巨大な行列をメモリに置かない。"""
+    if X.shape[1] <= 2 * out:
+        return X
+    X = X.float()
+    X = (X - X.mean(0)) / (X.std(0) + 1e-6)
+    Z = torch.zeros(X.shape[0], out)
+    for j in range(0, X.shape[1], block):
+        g = torch.Generator().manual_seed(seed + j)
+        R = torch.randn(min(block, X.shape[1] - j), out, generator=g) / math.sqrt(out)
+        Z += X[:, j:j + block] @ R
+    return Z
+
+
 def collect_dump(dump_dir, keys):
     """送り手: 役割ごとに rollout 前 (ステップ 0) / 後 (ステップ T) の全層、潜在ベクトルの平均。注入の差分の平均。"""
     feats = defaultdict(dict)
@@ -193,11 +224,14 @@ def collect_dump(dump_dir, keys):
             if "latents" in e:
                 feats[f"{role}.lat_mean"][k] = e["latents"].float().mean(0)
                 feats[f"{role}.lat_last"][k] = e["latents"][-1].float()
+                feats[f"{role}.lat_flat"][k] = tokproj(e["latents"], k=32)
             if "lens_ids" in e:
                 lens[role][k] = (e["model"], e["lens_ids"].long())
         for role, e in r["injections"].items():
             if e.get("delta") is not None:
-                feats[f"inject.{role}"][k] = (e["delta"].float() * (e["gate"] or 0.0) * e.get("scale", 1.0)).mean(0)
+                d = e["delta"].float() * (e["gate"] or 0.0) * e.get("scale", 1.0)
+                feats[f"inject.{role}"][k] = d.mean(0)
+                feats[f"inject.{role}.flat"][k] = tokproj(d, k=64)
     return feats, lens
 
 
@@ -209,8 +243,11 @@ def collect_mem(mem_dir, keys):
             continue
         chunks = tload(p)
         for i, c in enumerate(chunks):
-            feats[f"memory.{ROLES[i] if i < 3 else i}"][k] = c.float().reshape(-1, c.shape[-1]).mean(0)
+            name = f"memory.{ROLES[i] if i < 3 else i}"
+            feats[name][k] = c.float().reshape(-1, c.shape[-1]).mean(0)
+            feats[f"{name}.flat"][k] = tokproj(c, k=64)
         feats["memory.all"][k] = torch.cat([c.float().reshape(-1, c.shape[-1]).mean(0) for c in chunks])
+        feats["memory.all.flat"][k] = torch.cat([tokproj(c, k=64) for c in chunks])
     return feats
 
 
@@ -236,7 +273,7 @@ def collect_judger(cond_dirs, keys):
             rec["donor"][k] = r["ctx"].get("donor", k)
             e = r["injections"].get("judger")
             if e and e.get("delta") is not None:
-                rec["inject"][k] = (e["delta"].float() * (e["gate"] or 0.0) * e.get("scale", 1.0)).mean(0)
+                rec["inject"][k] = tokproj(e["delta"].float() * (e["gate"] or 0.0) * e.get("scale", 1.0), k=64)
         out[cond] = rec
     return out
 
@@ -254,17 +291,20 @@ def run_presence(feats, judger, labels, keys, n_perm, report, res, layer_null=0)
         for name in (f"{role}.pre", f"{role}.post"):
             if name in feats:
                 stages.append((name, "layers"))
-        for name in (f"{role}.lat_mean",):
+        for name in (f"{role}.lat_mean", f"{role}.lat_flat"):
             if name in feats:
                 stages.append((name, "vec"))
-    for name in ["memory.planner", "memory.critic", "memory.refiner", "memory.all", "inject.critic", "inject.refiner"]:
-        if name in feats:
-            stages.append((name, "vec"))
+    for base in ["memory.planner", "memory.critic", "memory.refiner", "memory.all", "inject.critic", "inject.refiner"]:
+        for name in (base, base + ".flat"):
+            if name in feats:
+                stages.append((name, "vec"))
     jstages = [(f"judger.{c}.last", c) for c in ("zero", "self", "shuf") if c in judger]
 
     res["presence"] = {}
     report.append("\n## ① ② 載っているか・運ばれているか (balanced accuracy、5 分割交差検証)")
     report.append("各セルは「最良の層での値 (層番号)」。層を持たない段階は 1 つの値。null95 = ラベルを並べ替えたときの 95% 点")
+    report.append("*.lat_mean / memory.* / inject.* はトークン方向に平均したもの、*.lat_flat / *.flat は平均せずに"
+                  "トークン方向をランダム射影 (32〜64 本) して位置ごとの情報を残したもの")
     report.append("層を持つ段階の null95 は、" + ("並べ替えるたびに最良の層を選び直した厳密な値 (--layer_null)" if layer_null else
                   "最良の層だけで並べ替えた値。層を選んだ分だけ bacc は高めに出るので、厳密には --layer_null を使う"))
     for lname, lab in labels.items():
@@ -287,6 +327,8 @@ def run_presence(feats, judger, labels, keys, n_perm, report, res, layer_null=0)
                 ks, X = stack(feats[name], ks_lab)
             if X is None or len(ks) < 20:
                 continue
+            if kind == "vec":
+                X = reduce_dim(X)
             if kind in ("layers", "judger"):
                 per_layer = []
                 for l in range(X.shape[1]):
@@ -430,8 +472,10 @@ def run_usage(judger, keys, labels, zero_preds, self_preds, report, res):
             res["usage"]["kl_vs_flip"] = {"n_changed": len(ch), "n_same": len(un), "auc": auc}
 
 
-def run_lens(lens, labels_gold, report, res, max_problems=None):
-    """GSM8K: 送り手の logit lens の上位トークンに、正解の数字が出てくるか。対照は別の問題の正解。"""
+def run_lens(lens, labels_gold, report, res, out, n_samples=8):
+    """送り手の logit lens の最上位トークンを各ステップでつなげて文字列に戻し、その中に正解の数が
+    そのまま (前後が数字でない形で) 出るかを見る。正解が 2 桁以上の問題だけを使う (1 桁は偶然に出やすい)。
+    対照は、同じ文字列の中に別の問題の正解が出るか。復元した文字列の例は lens_samples.txt に書く。"""
     if not lens or not labels_gold:
         return
     try:
@@ -439,14 +483,12 @@ def run_lens(lens, labels_gold, report, res, max_problems=None):
     except Exception as e:
         report.append(f"\n## logit lens: transformers が読めないので省略 ({e})")
         return
-    report.append("\n## logit lens: 送り手の各ステップの上位 10 トークンに、正解の数字 (最初のトークン) が出るか")
-    report.append("  hit = 1 回でも出た問題の割合、steps = 出たステップの割合の平均。対照 = 別の問題の正解で同じことをしたもの")
+    report.append("\n## logit lens: 送り手の各ステップの最上位トークンをつなげた文字列に、正解の数がそのまま出るか")
+    report.append("  正解が 2 桁以上の問題だけ。hit = 出た問題の割合。対照 = 別の問題の正解が出た割合 (同じ文字列で)")
     res["lens"] = {}
-    toks = {}
+    toks, samples = {}, []
     for role, d in lens.items():
-        ks = [k for k in d if k in labels_gold]
-        if max_problems:
-            ks = ks[:max_problems]
+        ks = [k for k in d if k in labels_gold and len(labels_gold[k].lstrip("-")) >= 2]
         if len(ks) < 10:
             continue
         model = d[ks[0]][0]
@@ -457,29 +499,74 @@ def run_lens(lens, labels_gold, report, res, max_problems=None):
                 report.append(f"  {role}: tokenizer {model} を読めませんでした ({e})")
                 continue
         tok = toks[model]
+        texts = {k: tok.decode(d[k][1][:, 0].tolist(), skip_special_tokens=True) for k in ks}
+        def found(text, ans):
+            return re.search(rf"(?<![0-9]){re.escape(ans)}(?![0-9])", text.replace(",", "")) is not None
+        own = sum(found(texts[k], labels_gold[k]) for k in ks) / len(ks)
+        other = [labels_gold[ks[(i + 1) % len(ks)]] for i in range(len(ks))]
+        ctrl = sum(found(texts[k], o) for k, o in zip(ks, other)) / len(ks)
+        n_digit = sum(sum(ch.isdigit() for ch in t) for t in texts.values()) / max(sum(len(t) for t in texts.values()), 1)
+        report.append(f"  {role:<8} 正解 hit={own:.3f}   対照 hit={ctrl:.3f}   (n={len(ks)}, 文字列中の数字の割合={n_digit:.3f})")
+        res["lens"][role] = {"own_hit": own, "ctrl_hit": ctrl, "n": len(ks), "digit_frac": n_digit}
+        for k in ks[:n_samples]:
+            samples.append(f"===== {role}  key={k}  正解={labels_gold[k]}\n{texts[k][:1500]}\n")
+    if samples:
+        with open(os.path.join(out, "lens_samples.txt"), "w") as f:
+            f.write("\n".join(samples))
+        report.append(f"  復元した文字列の例: {os.path.join(out, 'lens_samples.txt')}")
 
-        def cand(ans):
-            ids = set()
-            for s in (ans, " " + ans):
-                t = tok.encode(s, add_special_tokens=False)
-                if t:
-                    ids.add(t[0])
-            return ids
 
-        def score(pairs):
-            hits, steps = 0, 0.0
-            for k, ans in pairs:
-                ids = d[k][1]
-                c = torch.tensor(sorted(cand(ans)))
-                m = torch.isin(ids, c).any(1)
-                hits += int(m.any()); steps += m.float().mean().item()
-            return hits / len(pairs), steps / len(pairs)
+def run_harmful(judger, keys, ps, psh, report, res):
+    """shuffle で受け手が正解するかが、memory をくれた問題 (donor) の性質で決まるかを見る。
+    donor の性質: (a) donor 自身が self で正解したか、(b) donor の memory から作った judger への注入の大きさ。
+    受け手の問題の難しさの影響を除くため、受け手自身の self での正誤で層に分けて比べる。"""
+    if "shuf" not in judger or not psh or not ps:
+        return
+    Sh = judger["shuf"]
+    rows = []
+    for k in keys:
+        dn = Sh["donor"].get(k)
+        if k in psh and k in ps and dn in ps:
+            mag = Sh["inject"].get(k)
+            rows.append((int(bool(psh[k].get("ok"))), int(bool(ps[k].get("ok"))), int(bool(ps[dn].get("ok"))),
+                         None if mag is None else mag.norm().item()))
+    if len(rows) < 40:
+        return
+    report.append("\n### 失敗させやすい memory はあるか (shuffle の正誤 vs memory をくれた問題の性質)")
+    res["harmful"] = {}
 
-        own = [(k, labels_gold[k]) for k in ks]
-        other = [(k, labels_gold[ks[(i + 1) % len(ks)]]) for i, k in enumerate(ks)]
-        h1, s1 = score(own); h0, s0 = score(other)
-        report.append(f"  {role:<8} 正解: hit={h1:.3f} steps={s1:.4f}   対照: hit={h0:.3f} steps={s0:.4f}   (n={len(ks)})")
-        res["lens"][role] = {"own_hit": h1, "own_steps": s1, "ctrl_hit": h0, "ctrl_steps": s0, "n": len(ks)}
+    def strat_diff(rs):
+        num = den = 0.0
+        for s_ in (0, 1):
+            g = [r for r in rs if r[1] == s_]
+            a = [r[0] for r in g if r[2] == 1]; b = [r[0] for r in g if r[2] == 0]
+            if a and b:
+                w = len(g)
+                num += w * (sum(a) / len(a) - sum(b) / len(b)); den += w
+        return num / den if den else float("nan")
+
+    obs = strat_diff(rows)
+    gen = torch.Generator().manual_seed(11)
+    null = []
+    for _ in range(2000):
+        perm = []
+        for s_ in (0, 1):
+            g = [r for r in rows if r[1] == s_]
+            d_ = [g[i][2] for i in torch.randperm(len(g), generator=gen).tolist()]
+            perm += [(r[0], r[1], dv, r[3]) for r, dv in zip(g, d_)]
+        null.append(strat_diff(perm))
+    p = (1 + sum(abs(v) >= abs(obs) for v in null)) / (1 + len(null))
+    report.append(f"  (a) donor が self で正解した memory を受けると、shuffle の正解率が {obs:+.3f} 変わる "
+                  f"(受け手の self での正誤で層別、並べ替え検定 p={p:.4f}, n={len(rows)})")
+    res["harmful"]["donor_self_ok_effect"] = {"diff": obs, "p": p, "n": len(rows)}
+    mags = [(r[0], r[3]) for r in rows if r[3] is not None]
+    if len(mags) >= 40:
+        ok = [m for o, m in mags if o == 1]; ng = [m for o, m in mags if o == 0]
+        if ok and ng:
+            auc = sum((a < b) + 0.5 * (a == b) for a in ok for b in ng) / (len(ok) * len(ng))
+            report.append(f"  (b) 注入が大きいほど失敗しやすいか: AUC={auc:.3f} "
+                          f"(失敗した問題の注入のほうが大きい確率。0.5 = 無関係、正解 {len(ok)} 問 / 失敗 {len(ng)} 問)")
+            res["harmful"]["inject_norm_auc"] = auc
 
 
 def plot(res, out):
@@ -533,6 +620,7 @@ def main():
     mem = f"mem/{p}_s{s}_{t}"
     pz = load_preds(f"repro_runs/{args.preds_prefix}_zero/{VW}_{t}/preds.jsonl")
     ps = load_preds(f"repro_runs/{args.preds_prefix}_s{s}_self/{VW}_{t}/preds.jsonl")
+    psh = load_preds(f"repro_runs/{args.preds_prefix}_s{s}_shuf/{VW}_{t}/preds.jsonl")
     out = args.out or f"analysis/{p}_s{s}_{t}"
     os.makedirs(out, exist_ok=True)
 
@@ -558,10 +646,15 @@ def main():
     run_presence(feats, judger, labels, keys, args.n_perm, report, res, layer_null=args.layer_null)
     print("[analyze] usage (③) ...", flush=True)
     run_usage(judger, keys, labels, pz, ps, report, res)
+    run_harmful(judger, keys, ps, psh, report, res)
     if t == "gsm8k" and not args.no_lens:
         print("[analyze] logit lens ...", flush=True)
-        gold = {k: str(int(parse_number(pz[k]["gold"]))) for k in keys if k in pz and parse_number(pz[k].get("gold")) is not None}
-        run_lens(lens, gold, report, res)
+        gold = {}
+        for k in keys:
+            v = parse_number(pz[k].get("gold")) if k in pz else None
+            if v is not None and float(v).is_integer():
+                gold[k] = str(int(v))
+        run_lens(lens, gold, report, res, out)
 
     files = plot(res, out)
     with open(os.path.join(out, "report.txt"), "w") as f:

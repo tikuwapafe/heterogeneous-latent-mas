@@ -342,6 +342,10 @@ def _fit_alignment(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
+    _usave = __import__("os").environ.get("VW_ALIGN_U_SAVE", "")  # repro patch: アンカーの U を保存
+    if _usave:
+        torch.save({k: v.half() for k, v in u_by_name.items()}, _usave)
+        print(f"[merge] saved anchor U to {_usave}", flush=True)
     x_ref = u_by_name[ref_model_name].reshape(-1, int(cfg.vision_codec_dim))
     out_map: Dict[str, Dict[str, torch.Tensor]] = {}
     in_map: Dict[str, Dict[str, torch.Tensor]] = {}

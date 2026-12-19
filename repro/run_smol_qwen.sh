@@ -152,7 +152,7 @@ run_one() {
         --agent_model_names "$AGENTS" --role_model_map "$ROLE_MAP" \
         --agent_devices "${AGENT_DEVICES:-cuda:0}" \
         --max_new_tokens "$mnt" --generate_bs "$try_bs" \
-        --max_samples "$MAX_SAMPLES" \
+        --max_samples "$MAX_SAMPLES" --split "${SPLIT:-test}" \
         --temperature "$TEMPERATURE" --top_p "$TOP_P" --seed "$SEED" \
         --latent_steps "$LATENT_STEPS" \
         --run_dir "$run_dir" \

@@ -1,0 +1,11 @@
+{
+ "n": 2000,
+ "split": "train",
+ "bs": 8,
+ "max_new_tokens": 512,
+ "temperature": 0.6,
+ "top_p": 0.95,
+ "seed": 42,
+ "out": "data/teacher_gsm8k_train",
+ "check_padding": false
+}

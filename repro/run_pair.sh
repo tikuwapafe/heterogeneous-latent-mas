@@ -162,7 +162,7 @@ do_merge() {
     --ref_model_name "$QWEN" \
     --vision_codec_anchor_texts_path "$ANCHORS" \
     --vision_codec_align_max_anchors "$max_anchors" \
-    --vision_codec_align_batch_size 2 \
+    --vision_codec_align_batch_size "${ALIGN_BS:-2}" \
     --latent_steps "$LATENT_STEPS" \
     "${dev[@]}" \
     2>&1 | tee "$OUT_DIR/logs/merge.log"

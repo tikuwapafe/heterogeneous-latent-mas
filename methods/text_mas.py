@@ -3,6 +3,7 @@ from typing import Dict, List, Optional
 from . import default_agents
 from models import ModelWrapper
 from prompts import build_agent_messages_hierarchical_text_mas, build_agent_messages_sequential_text_mas
+from prompts import build_judger_user_prompt_noq  # repro patch (apply_noq.py)
 import re
 import time
 from utils import (
@@ -13,6 +14,68 @@ from utils import (
     run_with_timeout,
 )
 import argparse
+import hashlib
+import json
+import os
+import random
+
+# --- repro patch (apply_noq.py): 問題文なしの judger ---
+def _noq_on() -> bool:
+    return os.environ.get("VW_JUDGER_NOQ", "") == "1"
+
+
+def _noq_replace_user(messages, new_user_content: str, question: str):
+    """既存のメッセージの user だけを差し替える (system はそのまま)。user が 1 つでなければ止まる。"""
+    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if len(users) != 1:
+        raise RuntimeError(f"VW_JUDGER_NOQ=1: expected exactly 1 user message, got {len(users)}")
+    old = messages[users[0]].get("content")
+    if not (isinstance(old, str) and question and question in old):
+        raise RuntimeError("VW_JUDGER_NOQ=1: the original judger prompt does not contain the question as text")
+    out = [dict(m) for m in messages]
+    out[users[0]]["content"] = new_user_content
+    return out
+
+
+def _tm_key(question: str) -> str:
+    return hashlib.sha1(question.encode("utf-8")).hexdigest()[:16]
+
+
+def _tm_load_contexts():
+    """TEXTMAS_CTX_LOAD が未設定なら None。設定されていれば {問題のキー: judger に渡す context}。"""
+    path = os.environ.get("TEXTMAS_CTX_LOAD", "")
+    if not path:
+        return None
+    keys, ctx = [], {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if "question" not in rec or "context" not in rec:
+                raise KeyError(f"{path}: each line needs 'question' and 'context' (got keys {sorted(rec)[:12]})")
+            k = _tm_key(rec["question"])
+            if k not in ctx:
+                keys.append(k)
+            ctx[k] = rec["context"]
+    if os.environ.get("TEXTMAS_CTX_ZERO", "") == "1":
+        print(f"[repro-patch] TextMAS judger only, context = empty ({len(keys)} problems)", flush=True)
+        return {k: "" for k in keys}
+    seed_raw = os.environ.get("TEXTMAS_CTX_SHUFFLE_SEED", "")
+    if seed_raw:
+        if len(keys) < 2:
+            raise ValueError("Shuffling needs at least 2 problems.")
+        perm = list(range(len(keys)))
+        rng = random.Random(int(seed_raw))
+        for i in range(len(perm) - 1, 0, -1):  # Sattolo: 自分自身は選ばれない
+            j = rng.randrange(i)
+            perm[i], perm[j] = perm[j], perm[i]
+        print(f"[repro-patch] TextMAS judger only, context = other problem (seed {seed_raw}, {len(keys)} problems)",
+              flush=True)
+        return {keys[i]: ctx[keys[perm[i]]] for i in range(len(keys))}
+    print(f"[repro-patch] TextMAS judger only, context = own ({len(keys)} problems)", flush=True)
+    return ctx
 
 
 class TextMASMethod:
@@ -51,6 +114,8 @@ class TextMASMethod:
 
         self.role_model_map = self._normalize_role_map(role_model_map)
         self.agent_model_indices = self._assign_models_to_agents()
+        self._tm_ctx_map = _tm_load_contexts()  # repro patch (apply_noq.py)
+        self._noq_printed = False
 
     def _normalize_role_map(self, role_model_map: Optional[Dict[str, int]]) -> Dict[str, int]:
         if not role_model_map:
@@ -96,8 +161,17 @@ class TextMASMethod:
         final_texts = ["" for _ in range(batch_size)]
         judger_meta = None
         stop_regexes = get_stop_regexes(self.task)
+        if self._tm_ctx_map is not None:  # repro patch (apply_noq.py): 保存した前段の context を使う
+            for idx, item in enumerate(items):
+                k = _tm_key(item["question"])
+                if k not in self._tm_ctx_map:
+                    raise KeyError(f"question key {k} is not in TEXTMAS_CTX_LOAD")
+                contexts[idx] = self._tm_ctx_map[k]
+                history_contexts[idx] = contexts[idx]
 
         for agent_idx, agent in enumerate(self.agents):
+            if self._tm_ctx_map is not None and agent.role != "judger":
+                continue  # repro patch (apply_noq.py): 前段は回さない
             model_idx = self.agent_model_indices[agent_idx]
             wrapper = self.models[model_idx]
 
@@ -129,6 +203,19 @@ class TextMASMethod:
                     for idx, item in enumerate(items)
                 ]
 
+            if agent.role == "judger" and _noq_on():  # repro patch (apply_noq.py): judger は問題文を見ない
+                if self.args.prompt == "hierarchical":
+                    raise NotImplementedError("VW_JUDGER_NOQ=1 supports the sequential prompt only")
+                batch_messages = [
+                    _noq_replace_user(
+                        m, build_judger_user_prompt_noq("text", self.task, safe_contexts[i], self.args),
+                        items[i]["question"])
+                    for i, m in enumerate(batch_messages)
+                ]
+                if not self._noq_printed:
+                    print("[repro-patch] VW_JUDGER_NOQ=1 judger messages: "
+                          + json.dumps(batch_messages[0], ensure_ascii=False, default=str)[:4000], flush=True)
+                    self._noq_printed = True
             prompts, input_ids, attention_mask, tokens_batch = wrapper.prepare_chat_batch(
                 batch_messages, add_generation_prompt=True
             )
@@ -203,6 +290,13 @@ class TextMASMethod:
                     }
                 )
 
+        _ctx_dump = os.environ.get("TEXTMAS_CTX_DUMP", "")  # repro patch (apply_noq.py): 前段の出力を保存
+        if _ctx_dump:
+            os.makedirs(os.path.dirname(os.path.abspath(_ctx_dump)), exist_ok=True)
+            with open(_ctx_dump, "a", encoding="utf-8") as _f:
+                for idx, item in enumerate(items):
+                    _f.write(json.dumps({"question": item["question"], "context": history_contexts[idx]},
+                                        ensure_ascii=False) + "\n")
         infer_end = time.time()
         results: List[Dict] = []
         for idx, item in enumerate(items):

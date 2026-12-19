@@ -26,6 +26,7 @@ from models import ModelWrapper, _past_length
 from prompts import (
     build_agent_message_hierarchical_latent_mas,
     build_agent_message_sequential_latent_mas,
+    build_judger_user_prompt_noq,  # repro patch (apply_noq.py)
 )
 from utils import extract_answer_with_meta
 
@@ -256,7 +257,20 @@ def _build_position_ids_from_attention(attention_mask: torch.Tensor) -> torch.Te
     return pos.to(dtype=torch.long)
 
 
-def _extract_generated_ids(sequences: torch.Tensor, prompt_len: int) -> torch.Tensor:
+def _extract_generated_ids(sequences: torch.Tensor, prompt_len: int, input_ids=None) -> torch.Tensor:
+    # repro patch: generate() に埋め込みだけを渡すと、返り値はプロンプトを含まない (新しいトークンだけ)。
+    # 元のコードはそれでも先頭 prompt_len トークンを削るので、応答の前半が失われていた。
+    # 返り値の先頭が input_ids と一致するときだけ削る。VW_ORIG_SLICE=1 で元の動作。
+    if input_ids is not None:
+        seq = sequences[0].reshape(-1)
+        ref = input_ids[0].reshape(-1).to(seq.device)
+        if seq.shape[0] >= ref.shape[0] and torch.equal(seq[: ref.shape[0]], ref):
+            return seq[ref.shape[0]:]
+        return seq
+    return _extract_generated_ids_orig(sequences, prompt_len)
+
+
+def _extract_generated_ids_orig(sequences: torch.Tensor, prompt_len: int) -> torch.Tensor:
        
     seq = sequences[0]
     if seq.dim() != 1:
@@ -1016,6 +1030,24 @@ class StopOnRegex(StoppingCriteria):
 #   送り手の rollout については、各ステップの再整列前の最終層の状態 (hidden_raw) と、
 #   ステップ 0, 1, 2, 4, ..., T-1 と rollout 後 (T) の全層の状態 (layer_hidden) も残す。
 #   白い画像の埋め込みはどの問題でも同じなので、<dir>/base_<model>_<P>.pt に 1 回だけ保存する。
+# --- repro patch (apply_noq.py): 問題文なしの judger ---
+def _noq_on() -> bool:
+    return os.environ.get("VW_JUDGER_NOQ", "") == "1"
+
+
+def _noq_replace_user(messages, new_user_content: str, question: str):
+    """既存のメッセージの user だけを差し替える (system はそのまま)。user が 1 つでなければ止まる。"""
+    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if len(users) != 1:
+        raise RuntimeError(f"VW_JUDGER_NOQ=1: expected exactly 1 user message, got {len(users)}")
+    old = messages[users[0]].get("content")
+    if not (isinstance(old, str) and question and question in old):
+        raise RuntimeError("VW_JUDGER_NOQ=1: the original judger prompt does not contain the question as text")
+    out = [dict(m) for m in messages]
+    out[users[0]]["content"] = new_user_content
+    return out
+
+
 def _repro_probe_dir() -> str:
     return os.environ.get("VW_PROBE_DIR", "")
 
@@ -1024,6 +1056,30 @@ def _repro_inject_scale() -> float:
     raw = os.environ.get("VW_INJECT_SCALE", "")
     return float(raw) if raw else 1.0
 
+
+# --- repro patch (apply_rand.py): 大きさを揃えた乱数の注入 ---
+def _repro_randomize_delta(dlt: torch.Tensor, key: str) -> torch.Tensor:
+    """VW_INJECT_RANDOM が設定されていれば、dlt [P, H] を同じ大きさの乱数に置き換える。"""
+    mode = os.environ.get("VW_INJECT_RANDOM", "")
+    if not mode:
+        return dlt
+    seed = int(os.environ.get("VW_INJECT_RANDOM_SEED", "0"))
+    per = os.environ.get("VW_INJECT_RANDOM_PER", "fixed")
+    if per == "problem":
+        seed = (int(key, 16) if key else 0) ^ seed
+    elif per != "fixed":
+        raise ValueError(f"VW_INJECT_RANDOM_PER must be fixed or problem, got {per!r}")
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(seed)
+    x = dlt.detach().float().cpu()
+    z = torch.randn(x.shape, generator=gen)
+    if mode == "norm":
+        z = z / z.norm(dim=-1, keepdim=True).clamp_min(1e-12) * x.norm(dim=-1, keepdim=True)
+    elif mode == "moment":
+        z = x.mean(dim=-1, keepdim=True) + x.std(dim=-1, keepdim=True) * z
+    else:
+        raise ValueError(f"VW_INJECT_RANDOM must be norm or moment, got {mode!r}")
+    return z.to(device=dlt.device, dtype=dlt.dtype)
 
 def _repro_log(rec: Dict[str, Any]) -> None:
     path = os.environ.get("VW_GATE_LOG")
@@ -1470,6 +1526,7 @@ class VisionLatentMASMethodCODECNew:
             return
         rec["ctx"] = dict(getattr(self, "_repro_ctx", None) or {})
         rec["inject_scale"] = _repro_inject_scale()
+        rec["inject_random"] = os.environ.get("VW_INJECT_RANDOM", "")  # repro patch (apply_rand.py)
         os.makedirs(d, exist_ok=True)
         torch.save(rec, os.path.join(d, f"{rec['key']}.pt"))
         with open(os.path.join(d, "manifest.jsonl"), "a") as f:
@@ -1893,6 +1950,7 @@ class VisionLatentMASMethodCODECNew:
                 self._probe_add_injection(wrapper, None, None, base_img)  # repro patch (注入なし)
             else:
                 dlt = _resample_tokens(delta[b], len(pos)).to(device=device, dtype=emb_dtype)
+                dlt = _repro_randomize_delta(dlt, (getattr(self, "_repro_ctx", None) or {}).get("key", ""))  # repro patch (apply_rand.py)
                 g = gate[b].to(device=device, dtype=emb_dtype)
                 inputs_embeds[b, pos, :] = base_img + _repro_inject_scale() * g * dlt
                 self._probe_add_injection(wrapper, g, dlt, base_img)  # repro patch
@@ -1903,6 +1961,7 @@ class VisionLatentMASMethodCODECNew:
                             "delta_rms": float(dlt.float().pow(2).mean().sqrt()),
                             "base_rms": float(base_img.float().pow(2).mean().sqrt())}
                     _rec["inject_scale"] = _repro_inject_scale()
+                    _rec["inject_random"] = os.environ.get("VW_INJECT_RANDOM", "")  # repro patch (apply_rand.py)
                     _rec["inj_over_base"] = (_rec["inject_scale"] * _rec["gate"] * _rec["delta_rms"]
                                              / max(_rec["base_rms"], 1e-8))
                     _rec.update(getattr(self, "_repro_ctx", None) or {})  # cond / key / role / donor
@@ -2322,6 +2381,15 @@ class VisionLatentMASMethodCODECNew:
         dummy_imgs = self.dummy_imgs_per_model[model_idx]
         dummy_img_primary = dummy_imgs[0]
         messages = self._build_agent_messages("judger", question, memory_placeholder="")
+        if _noq_on():  # repro patch (apply_noq.py): judger は問題文を見ない
+            if str(self.mode).lower() == "hierarchical":
+                raise NotImplementedError("VW_JUDGER_NOQ=1 supports the sequential prompt only")
+            messages = _noq_replace_user(
+                messages, build_judger_user_prompt_noq("latent", self.args.task, "", self.args), question)
+            if not getattr(self, "_noq_printed", False):
+                print("[repro-patch] VW_JUDGER_NOQ=1 judger messages: "
+                      + json.dumps(messages, ensure_ascii=False, default=str)[:4000], flush=True)
+                self._noq_printed = True
         is_internvl = _is_internvl_wrapper(wrapper)
         is_minicpm = _is_minicpm_wrapper(wrapper)
         judger_do_sample = self.do_sample and (not is_internvl) and (not self._has_minicpm_in_pool)
@@ -2367,7 +2435,7 @@ class VisionLatentMASMethodCODECNew:
                     remove_invalid_values=remove_invalid_values,
                 )
                 prompt_len = int(mm.get("attention_mask", torch.ones_like(mm["input_ids"])).sum(dim=1)[0].item())
-                gen_ids = _extract_generated_ids(out, prompt_len)
+                gen_ids = _extract_generated_ids(out, prompt_len, None if os.environ.get("VW_ORIG_SLICE", "") == "1" else mm.get("input_ids"))
                 return tok.decode(gen_ids, skip_special_tokens=True)
             except Exception:
                 out = text_model.generate(
@@ -2382,7 +2450,7 @@ class VisionLatentMASMethodCODECNew:
                     remove_invalid_values=remove_invalid_values,
                 )
                 prompt_len = int(mm.get("attention_mask", torch.ones_like(mm["input_ids"])).sum(dim=1)[0].item())
-                gen_ids = _extract_generated_ids(out, prompt_len)
+                gen_ids = _extract_generated_ids(out, prompt_len, None if os.environ.get("VW_ORIG_SLICE", "") == "1" else mm.get("input_ids"))
                 return tok.decode(gen_ids, skip_special_tokens=True)
 
         if is_minicpm:
@@ -2421,7 +2489,7 @@ class VisionLatentMASMethodCODECNew:
                 remove_invalid_values=remove_invalid_values,
             )
             prompt_len = int(mm.get("attention_mask", torch.ones_like(mm["input_ids"])).sum(dim=1)[0].item())
-            gen_ids = _extract_generated_ids(out, prompt_len)
+            gen_ids = _extract_generated_ids(out, prompt_len, None if os.environ.get("VW_ORIG_SLICE", "") == "1" else mm.get("input_ids"))
             return tok.decode(gen_ids, skip_special_tokens=True)
 
                             
@@ -2475,7 +2543,7 @@ class VisionLatentMASMethodCODECNew:
                 remove_invalid_values=remove_invalid_values,
             )
             prompt_len = int(mm.get("attention_mask", torch.ones_like(mm["input_ids"])).sum(dim=1)[0].item())
-            gen_ids = _extract_generated_ids(out, prompt_len)
+            gen_ids = _extract_generated_ids(out, prompt_len, None if os.environ.get("VW_ORIG_SLICE", "") == "1" else mm.get("input_ids"))
             return tok.decode(gen_ids, skip_special_tokens=True) if tok is not None else str(gen_ids)
         except Exception as _repro_e:
             # repro patch: the original code silently retries WITHOUT the injected embeddings (input_ids only).
@@ -2496,5 +2564,5 @@ class VisionLatentMASMethodCODECNew:
                 remove_invalid_values=remove_invalid_values,
             )
             prompt_len = int(mm.get("attention_mask", torch.ones_like(mm["input_ids"])).sum(dim=1)[0].item())
-            gen_ids = _extract_generated_ids(out, prompt_len)
+            gen_ids = _extract_generated_ids(out, prompt_len, None if os.environ.get("VW_ORIG_SLICE", "") == "1" else mm.get("input_ids"))
             return tok.decode(gen_ids, skip_special_tokens=True) if tok is not None else str(gen_ids)

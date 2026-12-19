@@ -25,9 +25,20 @@ from models import ModelWrapper, _past_length
 
                                                                                                  
 from methods.vision_latent_mas_codec_new import (
+
     LatentToUniversalEncoder,
     UniversalToVisionDecoder,
 )
+
+
+def _vw_last_pos(mask):
+    """repro patch: 各行の最後の有効トークンの位置。VW_PAD_FIX=1 なら左右どちらの padding でも正しい。"""
+    import os as _os
+    if _os.environ.get("VW_PAD_FIX", "") == "1":
+        m = (mask != 0).long()
+        return (m.shape[1] - 1 - m.flip(1).argmax(dim=1)).long()
+    return (mask.sum(dim=1) - 1).long()
+
 
 
                                
@@ -376,8 +387,9 @@ def _get_hidden_states_tuple(out: Any) -> Optional[Tuple[torch.Tensor, ...]]:
 
 def _ridge_fit(X: torch.Tensor, Y: torch.Tensor, ridge: float = 1e-3) -> Tuple[torch.Tensor, torch.Tensor]:
                                                                                
-    Xc = X.detach().float().cpu()
-    Yc = Y.detach().float().cpu()
+    _dt = torch.float64 if os.environ.get("VW_RIDGE_FP64", "") == "1" else torch.float32  # repro patch: float32 では解が壊れる
+    Xc = X.detach().to(_dt).cpu()
+    Yc = Y.detach().to(_dt).cpu()
     if Xc.ndim != 2 or Yc.ndim != 2:
         raise ValueError("X and Y must be 2D")
     if Xc.shape != Yc.shape:
@@ -1382,6 +1394,50 @@ def _train_one_model(
         p.requires_grad_(False)
 
     H = _infer_hidden_size(wrapper)
+
+    # repro patch: VW_TRAIN_LATENTS_DIR(VW の dump で保存した rollout を encoder の入力にする)
+    _lat_bank = None
+    _lat_dir = os.environ.get("VW_TRAIN_LATENTS_DIR", "").strip()
+    if _lat_dir:
+        import glob as _glob
+        _lat_role = os.environ.get("VW_TRAIN_LATENTS_ROLE", "planner").strip() or "planner"
+        _lat_excl = set()
+        _lat_ex_path = os.environ.get("VW_TRAIN_LATENTS_EXCLUDE", "").strip()
+        if _lat_ex_path:
+            with open(_lat_ex_path, encoding="utf-8") as _f:
+                for _line in _f:
+                    if _line.strip():
+                        _o = json.loads(_line)
+                        _lat_excl.add(_o["text"] if isinstance(_o, dict) else str(_o))
+        _lat_bank = {}
+        _n_files = _n_excl = _n_other_model = 0
+        for _fp in sorted(_glob.glob(os.path.join(_lat_dir, "*.pt"))):
+            _n_files += 1
+            try:
+                _rec = torch.load(_fp, map_location="cpu", weights_only=False)
+            except Exception:
+                continue
+            if not isinstance(_rec, dict):
+                continue
+            _s = (_rec.get("senders") or {}).get(_lat_role) or {}
+            _lt, _q = _s.get("latents"), _rec.get("question")
+            if _lt is None or not _q:
+                continue
+            if str(_s.get("model", "")) != str(wrapper.model_name):
+                _n_other_model += 1
+                continue
+            if _q in _lat_excl:
+                _n_excl += 1
+                continue
+            _lat_bank[_q] = _lt.float()
+        if _ddp_rank() == 0:
+            _shapes = sorted({tuple(v.shape) for v in _lat_bank.values()})
+            print(f"[codec-train][latents] {_lat_dir} role={_lat_role}: ファイル {_n_files}、使う問題 {len(_lat_bank)}、"
+                  f"除いた問題 {_n_excl}、別のモデル {_n_other_model}、形 {_shapes}", flush=True)
+        if len(_lat_bank) < 4:
+            raise RuntimeError(f"VW_TRAIN_LATENTS_DIR={_lat_dir} から使える rollout が {len(_lat_bank)} 個しかありません")
+        anchor_texts = sorted(_lat_bank)
+
     enc = LatentToUniversalEncoder(
         h_in=H,
         d_univ=int(cfg.vision_codec_dim),
@@ -1501,12 +1557,14 @@ def _train_one_model(
             hs_t = _get_hidden_states_tuple(out_t)
             if not hs_t:
                 raise RuntimeError("Teacher forward did not return hidden_states")
-            last_pos = (teacher_mask.sum(dim=1) - 1).long()
+            last_pos = _vw_last_pos(teacher_mask)
             teacher_h = hs_t[-1][torch.arange(B, device=device), last_pos, :]
             teacher_logits = out_t.logits[torch.arange(B, device=device), last_pos, :]
 
                                     
-        if rollout_mode == "token":
+        if _lat_bank is not None:  # repro patch: 保存済みの VW の rollout [B, 1, T, H]
+            latents = torch.stack([_lat_bank[_t] for _t in batch_texts]).unsqueeze(1).to(device)
+        elif rollout_mode == "token":
             latents = _sample_token_rollouts(
                 wrapper,
                 input_ids=teacher_ids,
@@ -1678,7 +1736,7 @@ def _train_one_model(
             if not hs_s:
                 raise RuntimeError("Student forward did not return hidden_states")
             last_pos_s = (
-                (attn_s.sum(dim=1) - 1).long()
+                _vw_last_pos(attn_s)
                 if attn_s is not None
                 else torch.full((B,), inputs_embeds.shape[1] - 1, device=device, dtype=torch.long)
             )
@@ -1777,6 +1835,28 @@ def _train_one_model(
             continue
 
         opt.step()
+
+        # repro patch: VW_SAVE_EVERY(N step ごとに途中の codec を保存)
+        _save_every = int(os.environ.get("VW_SAVE_EVERY", "0") or 0)
+        if _save_every > 0 and ((_step + 1) % _save_every) == 0 and _ddp_rank() == 0:
+            _save_dir = os.environ.get("VW_SAVE_DIR", "").strip() or "codec_steps"
+            _enc_m = enc.module if hasattr(enc, "module") else enc
+            _dec_m = dec.module if hasattr(dec, "module") else dec
+            _name = wrapper.model_name
+            _ck = _build_codec_checkpoint(
+                model_names=[_name],
+                ref_model_name=_name,
+                cfg=cfg,
+                encoders={_name: {k: v.detach().float().cpu() for k, v in _enc_m.state_dict().items()}},
+                decoders={_name: {k: v.detach().float().cpu() for k, v in _dec_m.state_dict().items()}},
+                align=_identity_alignment(model_names=[_name], codec_dim=int(cfg.vision_codec_dim), ref_idx=0, ref_name=_name),
+                is_partial=True,
+            )
+            _ck["step"] = int(_step + 1)
+            _short = _name.rstrip("/").split("/")[-1]
+            _p = os.path.join(_save_dir, f"{_short}_step{_step + 1:05d}.pt")
+            _atomic_torch_save(_ck, _p)
+            print(f"[codec-train][step-save] {_p}", flush=True)
 
         if _ddp_rank() == 0 and isinstance(pbar, tqdm):
             pbar.set_postfix({"loss": f"{float(loss.detach().cpu()):.6f}"})

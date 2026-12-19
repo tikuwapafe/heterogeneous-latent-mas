@@ -742,7 +742,10 @@ class ModelWrapper:
         outputs = text_model(**fwd)
         past = outputs.past_key_values
 
-        last_hidden = outputs.hidden_states[-1][:, -1, :]         
+        last_hidden = outputs.hidden_states[-1][:, -1, :]
+        # repro patch: VW_PAD_FIX=1 なら、rollout のマスクに左 padding の 0 を残す
+        _pad_fix = os.environ.get("VW_PAD_FIX", "") == "1"
+        _run_mask = attention_mask.to(dtype=torch.long)         
 
         latent_embeds: List[torch.Tensor] = []
 
@@ -756,11 +759,18 @@ class ModelWrapper:
             latent_embed = latent_vec.unsqueeze(1)
 
             past_len = _past_length(past)
-            latent_mask = torch.ones(
-                (latent_embed.shape[0], past_len + 1),
-                dtype=torch.long,
-                device=self.device,
-            )
+            if _pad_fix:
+                _run_mask = torch.cat(
+                    [_run_mask, torch.ones((_run_mask.shape[0], 1), dtype=torch.long, device=_run_mask.device)], dim=-1)
+                if _run_mask.shape[1] != past_len + 1:
+                    raise RuntimeError(f"VW_PAD_FIX: mask length {_run_mask.shape[1]} != past_len + 1 = {past_len + 1}")
+                latent_mask = _run_mask
+            else:
+                latent_mask = torch.ones(
+                    (latent_embed.shape[0], past_len + 1),
+                    dtype=torch.long,
+                    device=self.device,
+                )
             step_fwd = {
                 "inputs_embeds": latent_embed,
                 "attention_mask": latent_mask,

@@ -1,32 +1,62 @@
-.pyc
+# Python cache and bytecode
 __pycache__/
-*.pyo
+*.py[cod]
 
 
 # Ignore virtual environment directories
+.venv/
 venv/
 env/
 
 
 # Ignore Jupyter Notebook checkpoints
 .ipynb_checkpoints/
-# Ignore log files
+
+
+# Logs and temporary/backup files
 *.log
+*.tmp
+*.bak*
+*.patch
+*.tgz
 
-scripts/squash*
 
-
-
-
-
-# DS_Store files (macOS)
+# macOS
 .DS_Store
 
 
-# 追加
+# Experiment outputs and caches
+analysis/
+amp/
+bak/
 checkpoints/
 codec_loss.csv
 codec_loss.png
+data/calibrated/*.jsonl
+data/teacher_gsm8k_train/teacher.jsonl
+data/vision_codec_anchor_text/*.jsonl
+date/
 diag_cache/
+logs*/
+mem/
+probe/
 repro_runs/
+runs_2hop/
+runs_codec/
+
+
+# Model/checkpoint artifacts
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+
+
+# Third-party cache
+.cache/
+wandb/
+
+
+# Existing project-specific rule
+scripts/squash*
 

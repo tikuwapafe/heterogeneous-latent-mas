@@ -914,3 +914,33 @@ Present your reasoning, and then clearly state your final answer at the end.
         {"role": "system", "content": system_message},
         {"role": "user", "content": user_content},
     ]
+
+
+# --- repro patch (apply_noq.py): 問題文なしの judger。VW_JUDGER_NOQ=1 のときだけ methods から呼ばれる ---
+def build_judger_user_prompt_noq(channel: str, task: str, context: str = "", args=None) -> str:
+    """judger の user message (問題文なし)。channel は "latent" (VW) か "text" (TextMAS)。
+    答えの形式の行は、既存の sequential の judger と同じ。"""
+    if task != "gsm8k":
+        raise NotImplementedError(f"VW_JUDGER_NOQ=1 supports gsm8k only (got task={task})")
+    answer_line = "At the end, output the final answer on a single line as: #### <number>."
+    common = (
+        "Using only the information you received from the other agents, work out the question and solve it. "
+        "If you are unsure, still give your best guess.\n\n"
+        "You must reason step-by-step without outputting other irrelevant information.\n\n"
+        f"{answer_line}\n"
+    )
+    if channel == "latent":
+        return (
+            "\nYou are the final solver agent in a multi-agent system. The other agents have already read a math "
+            "question and passed their reasoning to you as latent information. The question itself is not shown "
+            "to you.\n\n" + common
+        )
+    if channel == "text":
+        ctx = _truncate_ctx(context, args)
+        return (
+            "\nYou are the final solver agent in a multi-agent system. The other agents have already read a math "
+            "question and passed their reasoning to you as the text below. The question itself is not shown "
+            "to you.\n\n"
+            f"Messages from Previous Agents:\n{ctx}\n\n" + common
+        )
+    raise ValueError(f"unknown channel: {channel}")

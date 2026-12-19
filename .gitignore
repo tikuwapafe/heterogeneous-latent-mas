@@ -60,3 +60,9 @@ wandb/
 # Existing project-specific rule
 scripts/squash*
 
+
+
+# Split-setting experiment (12/19)
+data/gsm8k_split/
+runs_split/
+logs_split/

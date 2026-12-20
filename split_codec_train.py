@@ -10,10 +10,17 @@ codec :codec_train.Codec(第 2 版と同じ作り。--init interp:出力 = 線�
   recon   受け手が K 本だけから前提を書き戻す交差エントロピー(LatComm の Stage 1 と同じ考え方。課題によらない)
   answer  受け手が質問と K 本から、GSM8K の解答(計算の注釈を除いたもの、思考は空で閉じる)を書く交差エントロピー
   both    recon + --answer_weight × answer
+  distill 元の VW の codec の損失(自己蒸留):「Message: {前提} Acknowledge.」をテキストで読んだ受け手(先生)と、
+          前提を K 本で読んだ受け手(生徒)の、最後の位置の最終層の状態の MSE × --mse_weight(既定 1.0)と、次のトークンの
+          分布の KL(先生 ‖ 生徒)× --kl_weight(既定 0.25)。重みは train_vision_latent_mas_codec_new.py の既定と同じ。
+          注入の大きさを白い画像に揃える項(stats)は、白い画像に足さないので使わない。損失の違いだけを切り分けるための版
 評価(--eval_every ごと、学習しない test の前提 --eval_n 本、idx >= --eval_idx_min):
   K 本(codec)/ 線形補間で K 本 / 詰めない埋め込み(上限)/ 何も渡さない(下限)の、書き戻しの交差エントロピーと
-  トークンの正解率(teacher forcing)。answer を使うときは解答の交差エントロピーも。
-最後に:train の --mean_n 本の codec の出力の平均(全問に同じものを渡す対照 = LatComm の Constant packet)を
+  トークンの正解率(teacher forcing)。書き戻しはどの損失でも測る(損失どうしを同じ物差しで比べるため)。
+  answer を使うときは解答の、distill を使うときは自己蒸留の損失も。
+  学習の目的(recon → 書き戻しの ce、answer → 解答の ce、both → 書き戻し + 重み × 解答、distill → 自己蒸留の損失)が
+  一番よかった時点の codec を codec_best.pt に残す(12/20 追加。8 時間の学習で途中から過学習したため)。codec.pt は最後。
+最後に:一番よかった codec で、train の --mean_n 本の出力の平均(全問に同じものを渡す対照 = LatComm の Constant packet)を
   mean_packet.pt に保存する。
 
 最初に自己点検:(1) 受け手のプロンプトを目印の位置で分けて組み立てたものと、テキストを 1 回で tokenize したものの
@@ -23,6 +30,7 @@ codec :codec_train.Codec(第 2 版と同じ作り。--init interp:出力 = 線�
   python gsm8k_split.py --out data/gsm8k_split
   CUDA_VISIBLE_DEVICES=0 python split_codec_train.py --out runs_split/k16_recon --K 16 --smoke
   CUDA_VISIBLE_DEVICES=0 python split_codec_train.py --out runs_split/k16_recon --K 16 --max_hours 8
+  評価には codec_best.pt を使う(repro/split_eval.py --codec runs_split/k16_recon/codec_best.pt)
 """
 import argparse
 import json
@@ -67,6 +75,16 @@ class Receiver:
     def answer_target(self, row):
         return self.tok(sc.clean_solution(row["solution"]), add_special_tokens=False)["input_ids"] + [self.im_end]
 
+    def distill(self, rows, slots_list, feats=None):
+        """自己蒸留の (MSE, KL)。先生 = 前提の埋め込みをそのまま置いたもの(= テキストで読む)、生徒 = slots"""
+        pre, post = self.parts("distill")
+        if feats is None:
+            feats = [self.features(r["premise"])[0] for r in rows]
+        dt = self.emb.weight.dtype
+        Et, Mt, _, _, lt = sc.build_batch(self.emb, [(pre, f, post, None) for f in feats], self.dev, dt)
+        Es, Ms, _, _, ls = sc.build_batch(self.emb, [(pre, s, post, None) for s in slots_list], self.dev, dt)
+        return sc.distill_loss(self.core, self.lm_head, Et, Mt, lt, Es, Ms, ls)
+
     def loss(self, kind, rows, slots_list):
         """rows と slots_list(各 [S, H] か None)から、kind の損失と正解率"""
         batch = []
@@ -79,10 +97,33 @@ class Receiver:
 
 
 @torch.no_grad()
-def evaluate(env, codec, rows, K, kinds, bs):
-    """書き戻し(と解答)の交差エントロピー・正解率を、codec / interp / direct / zero で"""
+def evaluate(env, codec, rows, K, kinds, bs, args=None):
+    """書き戻し(と解答)の交差エントロピー・正解率を、codec / interp / direct / zero で。distill は codec・interp・zero の
+    自己蒸留の損失(direct は先生そのものなので 0)"""
     res = {}
-    for kind in kinds:
+    if "distill" in kinds:
+        for cond in ("codec", "interp", "zero"):
+            tm, tk, n = 0.0, 0.0, 0
+            for i in range(0, len(rows), bs):
+                chunk = rows[i: i + bs]
+                feats = [env.features(r["premise"])[0] for r in chunk]
+                if cond == "codec":
+                    x, pad = ct.pad_batch(feats, env.dev)
+                    y = codec(x, pad)
+                    slots = [y[j] for j in range(len(chunk))]
+                elif cond == "interp":
+                    slots = [sc.interp(f, K) for f in feats]
+                else:
+                    slots = [None] * len(chunk)
+                mse, kl = env.distill(chunk, slots, feats)
+                tm += mse.item() * len(chunk)
+                tk += kl.item() * len(chunk)
+                n += len(chunk)
+            res[f"distill_{cond}_mse"] = round(tm / n, 5)
+            res[f"distill_{cond}_kl"] = round(tk / n, 5)
+            w_m, w_k = (args.mse_weight, args.kl_weight) if args else (1.0, 0.25)
+            res[f"distill_{cond}_loss"] = round(w_m * tm / n + w_k * tk / n, 5)
+    for kind in [k for k in kinds if k != "distill"]:
         for cond in ("codec", "interp", "direct", "zero"):
             tot_l, tot_a, n = 0.0, 0.0, 0
             for i in range(0, len(rows), bs):
@@ -119,8 +160,10 @@ def main():
     ap.add_argument("--dec_layers", type=int, default=2)
     ap.add_argument("--max_in", type=int, default=1024)
     ap.add_argument("--init", default="interp", choices=["interp", "random"])
-    ap.add_argument("--loss", default="recon", choices=["recon", "answer", "both"])
+    ap.add_argument("--loss", default="recon", choices=["recon", "answer", "both", "distill"])
     ap.add_argument("--answer_weight", type=float, default=1.0)
+    ap.add_argument("--mse_weight", type=float, default=1.0, help="distill の状態の MSE の重み(元の VW の既定 1.0)")
+    ap.add_argument("--kl_weight", type=float, default=0.25, help="distill の KL の重み(元の VW の既定 0.25)")
     ap.add_argument("--bs", type=int, default=8)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--warmup", type=int, default=100)
@@ -177,7 +220,8 @@ def train(args):
     codec = ct.Codec(H, args.K, args.d, args.heads, args.enc_layers, args.dec_layers, args.max_in, emb_norm,
                      residual=(args.init == "interp")).to(dev)
     n_params = sum(p.numel() for p in codec.parameters())
-    kinds = ["recon", "answer"] if args.loss == "both" else [args.loss]
+    kinds = {"recon": ["recon"], "answer": ["recon", "answer"], "both": ["recon", "answer"],
+             "distill": ["recon", "distill"]}[args.loss]
     with open(os.path.join(args.out, "config.json"), "w") as f:
         json.dump({**vars(args), "codec_params": n_params, "emb_norm": emb_norm, "n_train": len(tr_rows),
                    "n_eval": len(ev_rows)}, f, ensure_ascii=False, indent=1)
@@ -187,7 +231,7 @@ def train(args):
     # ---- 自己点検
     r0 = ev_rows[0]
     with torch.no_grad():
-        for kind in kinds:
+        for kind in [k for k in kinds if k != "distill"]:
             pre, post = env.parts(kind, r0["question"] if kind == "answer" else None)
             x, pids = env.features(r0["premise"])
             tgt = env.recon_target(r0["premise"]) if kind == "recon" else env.answer_target(r0)
@@ -204,18 +248,26 @@ def train(args):
             if not same:
                 print("[selfcheck] 注意:前提の最後と後ろの改行が 1 回の tokenize では別のトークンにまとまる"
                       "(例「.\\n\\n」)。損失の差が小さければ問題ない", flush=True)
-    e0 = evaluate(env, codec, ev_rows, args.K, kinds, args.eval_bs)
+        if "distill" in kinds:
+            mse, kl = env.distill([r0], [env.features(r0["premise"])[0]])
+            print(f"[selfcheck] distill:先生と同じものを生徒に渡すと MSE {mse.item():.2e}・KL {kl.item():.2e}(0 のはず)",
+                  flush=True)
+            if mse.item() > 1e-4 or kl.item() > 1e-4:
+                raise RuntimeError("自己蒸留の先生と生徒の組み立てが一致しない")
+    e0 = evaluate(env, codec, ev_rows, args.K, kinds, args.eval_bs, args)
     log = open(os.path.join(args.out, "train_log.jsonl"), "a")
     log.write(json.dumps({"step": 0, **e0}) + "\n")
     log.flush()
     print(f"[0] 評価(学習前){e0}", flush=True)
-    for kind in kinds:
+    for kind in [k for k in kinds if k != "distill"]:
         if e0[f"{kind}_direct_acc"] < 0.5:
             print(f"[selfcheck] 注意:詰めない埋め込みでも {kind} の正解率 {e0[f'{kind}_direct_acc']}。プロンプトを疑う",
                   flush=True)
 
     opt = torch.optim.AdamW(codec.parameters(), lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / args.warmup))
+    best = {"crit": objective(e0, args), "step": 0}
+    save(codec, args, 0, os.path.join(args.out, "codec_best.pt"), extra={"objective": best["crit"]})
     t0 = time.time()
     steps = 5 if args.smoke else args.max_steps
     step = 0
@@ -235,6 +287,10 @@ def train(args):
             l, a = env.loss("answer", batch, slots)
             loss = loss + (args.answer_weight if args.loss == "both" else 1.0) * l
             rec.update(answer_ce=round(l.item(), 4), answer_acc=round(a.item(), 3))
+        if args.loss == "distill":
+            mse, kl = env.distill(batch, slots, feats)
+            loss = loss + args.mse_weight * mse + args.kl_weight * kl
+            rec.update(distill_mse=round(mse.item(), 5), distill_kl=round(kl.item(), 5))
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(codec.parameters(), 1.0).item()
@@ -249,19 +305,28 @@ def train(args):
         hours = (time.time() - t0) / 3600
         if step % args.eval_every == 0 or (args.smoke and step == steps):
             codec.eval()
-            e = evaluate(env, codec, ev_rows, args.K, kinds, args.eval_bs)
+            e = evaluate(env, codec, ev_rows, args.K, kinds, args.eval_bs, args)
             codec.train()
-            log.write(json.dumps({"step": step, "hours": round(hours, 2), **e}) + "\n")
+            crit = objective(e, args)
+            is_best = crit < best["crit"]
+            log.write(json.dumps({"step": step, "hours": round(hours, 2), "objective": round(crit, 5),
+                                  "best": is_best, **e}) + "\n")
             log.flush()
-            print(f"[{step}] 評価 {e}", flush=True)
+            print(f"[{step}] 評価 目的 {crit:.4f}{'(これまでで一番よい)' if is_best else ''} {e}", flush=True)
             save(codec, args, step, os.path.join(args.out, "codec.pt"))
+            if is_best:
+                best.update(crit=crit, step=step)
+                save(codec, args, step, os.path.join(args.out, "codec_best.pt"), extra={"objective": crit})
         if hours > args.max_hours:
             print(f"[{step}] {args.max_hours} 時間を超えたので止める", flush=True)
             break
 
     codec.eval()
     save(codec, args, step, os.path.join(args.out, "codec.pt"))
-    # ---- 全問に同じものを渡す対照(Constant packet):train の codec の出力の平均
+    # ---- 一番よかった codec に戻してから、全問に同じものを渡す対照(Constant packet):train の codec の出力の平均
+    codec.load_state_dict(torch.load(os.path.join(args.out, "codec_best.pt"), map_location="cpu")["codec"])
+    print(f"[done] 一番よかったのは step {best['step']}(目的 {best['crit']:.4f})。mean_packet.pt はこの codec で作る",
+          flush=True)
     with torch.no_grad():
         mrows = tr_rows[: (16 if args.smoke else args.mean_n)]
         acc = None
@@ -270,14 +335,26 @@ def train(args):
             x, pad = ct.pad_batch(feats, dev)
             s = codec(x, pad).float().sum(0)
             acc = s if acc is None else acc + s
-        torch.save({"mean": (acc / len(mrows)).cpu(), "n": len(mrows), "K": args.K},
+        torch.save({"mean": (acc / len(mrows)).cpu(), "n": len(mrows), "K": args.K, "from_step": best["step"]},
                    os.path.join(args.out, "mean_packet.pt"))
-    print(f"[done] step {step}。codec.pt と mean_packet.pt(train {len(mrows)} 本の平均)を保存", flush=True)
+    print(f"[done] step {step}。codec.pt(最後)、codec_best.pt(step {best['step']})、mean_packet.pt(train {len(mrows)} 本の"
+          f"平均、best から)を保存", flush=True)
 
 
-def save(codec, args, step, path):
+def objective(e, args):
+    """学習の目的を評価の値で(小さいほどよい)。codec_best.pt を選ぶのに使う"""
+    if args.loss == "recon":
+        return e["recon_codec_ce"]
+    if args.loss == "answer":
+        return e["answer_codec_ce"]
+    if args.loss == "both":
+        return e["recon_codec_ce"] + args.answer_weight * e["answer_codec_ce"]
+    return e["distill_codec_loss"]
+
+
+def save(codec, args, step, path, extra=None):
     a = {**vars(args), "feat": "emb"}  # calibrated_rollout_codec.py などと同じ読み方ができるように
-    torch.save({"codec": codec.state_dict(), "args": a, "step": step, "n_max": None}, path)
+    torch.save({"codec": codec.state_dict(), "args": a, "step": step, "n_max": None, **(extra or {})}, path)
 
 
 if __name__ == "__main__":

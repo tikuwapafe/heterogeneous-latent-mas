@@ -10,6 +10,8 @@ split_codec_train.py(codec の学習)と repro/split_eval.py(生成で評価)が
 受け手:user message「Context:\n{目印}\n\n…」。目印を N 本のベクトルに置き換える(位置は連番)。
         - recon :「Repeat the context above exactly, word for word.」→ 思考を空で閉じて前提を書き戻す(学習の損失)
         - answer:質問 + 「reason step-by-step … #### <number>」(評価の生成。--loss answer の学習にも使う)
+        - distill:「Message: {目印} Acknowledge.」(元の VW の自己蒸留と同じ文面。--loss distill で、テキストを読んだときの
+          最後の位置の状態と次のトークンの分布を真似る)
 """
 import json
 import re
@@ -21,6 +23,8 @@ MARK = "ZQLATENTSLOTQZ"
 SYSTEM = "You are a helpful assistant."
 COPY_TMPL = "Copy the following text exactly, word for word.\n\nText:\n{text}"
 RECON_TMPL = "Context:\n" + MARK + "\n\nRepeat the context above exactly, word for word."
+# 元の VW の codec の自己蒸留と同じ文面(train_vision_latent_mas_codec_new.py の教師のプロンプト「Message: {文} Acknowledge.」)
+DISTILL_TMPL = "Message: " + MARK + " Acknowledge."
 ANSWER_TMPL = ("Context:\n" + MARK + "\n\nThe context above gives information about a math problem. "
                "Using it, answer the question below. If something is unclear, still give your best guess.\n\n"
                "Question: {question}\n\n"
@@ -90,10 +94,18 @@ def premise_span(tok, premise, thinking):
     return enc["input_ids"], idx
 
 
+def template(kind, question=None):
+    if kind == "recon":
+        return RECON_TMPL
+    if kind == "distill":
+        return DISTILL_TMPL
+    return ANSWER_TMPL.format(question=question)
+
+
 def receiver_parts(tok, kind, thinking, question=None, close=True):
     """目印の前と後のトークン id。kind = recon / answer。close = 思考を空で閉じる(学習と recon)。
     answer の評価(生成)は close=False で、受け手に考えさせる"""
-    user = RECON_TMPL if kind == "recon" else ANSWER_TMPL.format(question=question)
+    user = template(kind, question)
     s = chat(tok, user)
     if close:
         s = close_thinking(s, thinking)
@@ -105,7 +117,7 @@ def receiver_parts(tok, kind, thinking, question=None, close=True):
 
 def text_ids(tok, kind, thinking, premise, question=None, close=True):
     """目印をテキストの前提に置き換えたプロンプトを 1 回で tokenize したもの(自己点検用)"""
-    user = (RECON_TMPL if kind == "recon" else ANSWER_TMPL.format(question=question)).replace(MARK, premise)
+    user = template(kind, question).replace(MARK, premise)
     s = chat(tok, user)
     if close:
         s = close_thinking(s, thinking)
@@ -166,6 +178,26 @@ def target_loss(core, lm_head, E, M, tps, tids, mrope=True):
     loss = F.cross_entropy(logits, tids)
     acc = (logits.argmax(-1) == tids).float().mean()
     return loss, acc
+
+
+def last_state(core, lm_head, E, M, lasts, mrope=True):
+    """各列の最後の位置の最終層の状態 [B, H](float32)と次のトークンの log 確率 [B, V](float32)"""
+    B, L, _ = E.shape
+    out = core(inputs_embeds=E, attention_mask=M, position_ids=pos_ids(L, B, E.device, mrope), use_cache=False,
+               return_dict=True)
+    h = out.last_hidden_state[torch.arange(B, device=E.device), torch.tensor(lasts, device=E.device)]
+    return h.float(), torch.log_softmax(lm_head(h).float(), -1)
+
+
+def distill_loss(core, lm_head, E_t, M_t, last_t, E_s, M_s, last_s, mrope=True):
+    """元の VW の自己蒸留と同じ形:先生(テキストを読んだ)と生徒(ベクトルを読んだ)の最後の位置の状態の MSE と、
+    次のトークンの分布の KL(先生 ‖ 生徒)。先生は勾配なし"""
+    with torch.no_grad():
+        h_t, lp_t = last_state(core, lm_head, E_t, M_t, last_t, mrope)
+    h_s, lp_s = last_state(core, lm_head, E_s, M_s, last_s, mrope)
+    mse = F.mse_loss(h_s, h_t)
+    kl = F.kl_div(lp_s, lp_t, log_target=True, reduction="batchmean")
+    return mse, kl
 
 
 # ---------------------------------------------------------------- 送り手

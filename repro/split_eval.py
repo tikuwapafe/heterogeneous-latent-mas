@@ -9,6 +9,7 @@
   emb_interp  前提の埋め込みを線形補間で K 本
   emb_codec   前提の埋め込みを codec で K 本(split_codec_train.py の codec。--codec で指定)
   emb_mean    全問に同じ K 本(codec の出力の train での平均 = mean_packet.pt。Constant packet の対照)
+  emb_rand    codec の K 本と各本の大きさ(ノルム)は同じで、向きだけ乱数(LatentCommBench の Gaussian と同じ対照。12/20 追加)
   roll        送り手が前提を書き写す rollout(--feedback vw / soft / hard)をそのまま
   roll_codec  その rollout を codec で K 本(改良版 VW の本体)
   roll_interp その rollout を線形補間で K 本
@@ -23,6 +24,10 @@
   CUDA_VISIBLE_DEVICES=0 python -u repro/split_eval.py --stage emb_codec --codec runs_split/k16_recon/codec.pt \\
       --cond self --tag split_k16_codec_self
   python repro/split_eval.py --collect "split_*"
+  python repro/split_eval.py --collect "split_*" --pairs split_text:split_k16_recon_codec,split_k16_recon_codec:split_interp16
+      → 2 つの tag の同じ問題どうしで McNemar(正確な二項検定)
+  python repro/split_eval.py --collect "split_*" --detail
+      → 「前提のトークン数 / K」の区間ごと・質問に数字があるかどうかで分けた正答率
 """
 import argparse
 import glob
@@ -31,6 +36,7 @@ import math
 import os
 import sys
 import time
+import zlib
 from collections import defaultdict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -60,7 +66,33 @@ def norm_ans(x):
         return x
 
 
-def collect(pattern):
+def mcnemar(a, b):
+    """同じ問題の正誤の組 a, b(bool の list)から (a だけ正解, b だけ正解, 両側の正確な p 値)"""
+    n01 = sum(x and not y for x, y in zip(a, b))
+    n10 = sum(y and not x for x, y in zip(a, b))
+    n = n01 + n10
+    if n == 0:
+        return n01, n10, 1.0
+    k = min(n01, n10)
+    p = sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n
+    return n01, n10, min(1.0, 2 * p)
+
+
+def load_tag(tag):
+    p = os.path.join(ROOT, "repro_runs", tag, "split_gsm8k", "preds.jsonl")
+    return {json.loads(l)["idx"]: json.loads(l) for l in open(p) if l.strip()}
+
+
+def bucket(r):
+    if not r.get("K") or not r.get("premise_tokens"):
+        return None
+    x = r["premise_tokens"] / r["K"]
+    for lo, hi in ((0, 1.5), (1.5, 3), (3, 6), (6, 1e9)):
+        if lo <= x < hi:
+            return f"{lo}–{hi if hi < 1e9 else ''}倍"
+
+
+def collect(pattern, pairs="", detail=False):
     paths = sorted(glob.glob(os.path.join(ROOT, "repro_runs", pattern, "split_gsm8k", "preds.jsonl")))
     lines = [f"{'tag':34s} {'問題':>4s} {'正答率':>7s} {'95%区間':>15s} {'渡した本数':>9s} {'考え終われた':>11s} {'donor 一致':>10s}"]
     for p in paths:
@@ -76,6 +108,33 @@ def collect(pattern):
         tag = os.path.basename(os.path.dirname(os.path.dirname(p)))
         lines.append(f"{tag:34s} {len(rs):4d} {100 * k / len(rs):6.1f}% [{100 * lo:5.1f}, {100 * hi:5.1f}] "
                      f"{nv:9.1f} {100 * td:10.1f}% {dms}")
+    if pairs:
+        lines += ["", "McNemar(同じ問題どうし、両側の正確な二項検定)",
+                  f"{'A':30s} {'B':30s} {'問題':>4s} {'A':>6s} {'B':>6s} {'Aだけ':>5s} {'Bだけ':>5s} {'p':>7s}"]
+        for pr in pairs.split(","):
+            ta, tb = pr.split(":")
+            A, B = load_tag(ta), load_tag(tb)
+            ks = sorted(set(A) & set(B))
+            a = [A[k]["ok"] for k in ks]
+            b = [B[k]["ok"] for k in ks]
+            n01, n10, p = mcnemar(a, b)
+            lines.append(f"{ta:30s} {tb:30s} {len(ks):4d} {100 * sum(a) / max(1, len(ks)):5.1f}% "
+                         f"{100 * sum(b) / max(1, len(ks)):5.1f}% {n01:5d} {n10:5d} {p:7.3f}")
+    if detail:
+        lines += ["", "分けた正答率(%、括弧は問題数)。倍 = 前提のトークン数 / K(K のある条件だけ)"]
+        for p in paths:
+            rs = [json.loads(l) for l in open(p) if l.strip()]
+            if not rs:
+                continue
+            tag = os.path.basename(os.path.dirname(os.path.dirname(p)))
+            g = defaultdict(list)
+            for r in rs:
+                g["質問に数字" if r.get("q_digits") else "質問に数字なし"].append(r["ok"])
+                b = bucket(r)
+                if b:
+                    g[b].append(r["ok"])
+            cells = "  ".join(f"{k} {100 * sum(v) / len(v):.0f}({len(v)})" for k, v in g.items())
+            lines.append(f"{tag:34s} {cells}")
     txt = "\n".join(lines)
     print(txt)
     with open(os.path.join(ROOT, "analysis", "split_collect.txt"), "w") as f:
@@ -84,8 +143,8 @@ def collect(pattern):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["q_only", "text", "emb_interp", "emb_codec", "emb_mean", "roll", "roll_codec",
-                                        "roll_interp"])
+    ap.add_argument("--stage", choices=["q_only", "text", "emb_interp", "emb_codec", "emb_mean", "emb_rand", "roll",
+                                        "roll_codec", "roll_interp"])
     ap.add_argument("--cond", default="self", choices=["self", "shuf"])
     ap.add_argument("--feedback", default="soft", choices=["vw", "soft", "hard"])
     ap.add_argument("--soft_temp", type=float, default=1.0)
@@ -103,10 +162,12 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--shuffle_seed", type=int, default=0)
     ap.add_argument("--collect", default="", help="repro_runs の下の tag のパターン(例 split_*)。集計だけする")
+    ap.add_argument("--pairs", default="", help="--collect で McNemar をする tag の組(A:B をカンマ区切り)")
+    ap.add_argument("--detail", action="store_true", help="--collect で圧縮率・質問の数字ごとに分ける")
     args = ap.parse_args()
     if args.collect:
         os.makedirs(os.path.join(ROOT, "analysis"), exist_ok=True)
-        collect(args.collect)
+        collect(args.collect, args.pairs, args.detail)
         return
     if not args.stage or not args.tag:
         sys.exit("--stage と --tag が要る")
@@ -157,7 +218,7 @@ def run(args):
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
 
     codec, mean, K = None, None, args.K
-    if args.stage in ("emb_codec", "roll_codec", "emb_mean"):
+    if args.stage in ("emb_codec", "roll_codec", "emb_mean", "emb_rand"):
         if not args.codec:
             sys.exit("--codec が要る")
         ck = torch.load(os.path.join(ROOT, args.codec) if not os.path.isabs(args.codec) else args.codec,
@@ -196,11 +257,15 @@ def run(args):
         else:
             x = emb(torch.tensor([ids], device=dev))[0, span].float()
         info["t_sender"] = round(time.time() - t0, 3)
-        if args.stage.endswith("_codec"):
+        if args.stage.endswith("_codec") or args.stage == "emb_rand":
             if x.shape[0] > codec.max_in:
                 raise RuntimeError(f"{x.shape[0]} 本が codec の max_in を超える")
             xp, pad = ct.pad_batch([x], dev)
             x = codec(xp, pad)[0]
+            if args.stage == "emb_rand":  # 各本の大きさはそのまま、向きだけ乱数(問題ごとに決まった乱数)
+                g = torch.Generator(device="cpu").manual_seed(args.seed * 100003 + zlib.crc32(premise.encode()))
+                r = torch.randn(x.shape, generator=g).to(dev)
+                x = r / r.norm(dim=-1, keepdim=True) * x.float().norm(dim=-1, keepdim=True)
         elif args.stage.endswith("_interp"):
             x = sc.interp(x, K)
         return x, info
@@ -228,7 +293,7 @@ def run(args):
             gold = norm_ans(r["gold"])
             rec = {"idx": r["idx"], "gold": gold, "prediction": pred, "ok": bool(pred is not None and pred == gold),
                    "stage": args.stage, "cond": args.cond, "feedback": args.feedback if args.stage.startswith("roll") else None,
-                   "K": K if args.stage.endswith(("_codec", "_interp", "_mean")) else None,
+                   "K": K if args.stage.endswith(("_codec", "_interp", "_mean", "_rand")) else None,
                    "n_vectors": 0 if vecs is None else int(vecs.shape[0]), "donor_idx": d["idx"],
                    "donor_match": (pred == norm_ans(d["gold"])) if args.cond == "shuf" else None,
                    "gen_tokens": int(out.shape[1]), "think_done": "</think>" in tok.decode(out[0]),

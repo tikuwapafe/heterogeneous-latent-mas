@@ -87,9 +87,11 @@ def bucket(r):
     if not r.get("K") or not r.get("premise_tokens"):
         return None
     x = r["premise_tokens"] / r["K"]
-    for lo, hi in ((0, 1.5), (1.5, 3), (3, 6), (6, 1e9)):
+    # 1 倍未満は前提が K より短く、詰めるのではなく引き伸ばしている(12/21 に分けた)
+    for lo, hi, name in ((0, 1, "1倍未満(伸ばす)"), (1, 1.5, "1–1.5倍"), (1.5, 3, "1.5–3倍"), (3, 6, "3–6倍"),
+                         (6, 1e9, "6倍以上")):
         if lo <= x < hi:
-            return f"{lo}–{hi if hi < 1e9 else ''}倍"
+            return name
 
 
 def collect(pattern, pairs="", detail=False):
@@ -133,7 +135,8 @@ def collect(pattern, pairs="", detail=False):
                 b = bucket(r)
                 if b:
                     g[b].append(r["ok"])
-            cells = "  ".join(f"{k} {100 * sum(v) / len(v):.0f}({len(v)})" for k, v in g.items())
+            order = ["質問に数字なし", "質問に数字", "1倍未満(伸ばす)", "1–1.5倍", "1.5–3倍", "3–6倍", "6倍以上"]
+            cells = "  ".join(f"{k} {100 * sum(g[k]) / len(g[k]):.0f}({len(g[k])})" for k in order if k in g)
             lines.append(f"{tag:34s} {cells}")
     txt = "\n".join(lines)
     print(txt)

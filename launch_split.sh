@@ -65,7 +65,8 @@ case "${1:-}" in
     wait
     ;;
   eval_base)
-    run() { CUDA_VISIBLE_DEVICES=$1 $PY -u repro/split_eval.py "${@:2}" --n $N; }
+    # 1 つの条件が失敗しても、同じ GPU の残りの条件は続ける(12/22)
+    run() { CUDA_VISIBLE_DEVICES=$1 $PY -u repro/split_eval.py "${@:2}" --n $N || echo "[launch] 失敗:${*:2}"; }
     ( run 0 --stage q_only --tag split_q_only; run 0 --stage text --cond shuf --tag split_text_shuf ) > logs_split/eval_b0.log 2>&1 &
     ( run 1 --stage text --tag split_text; run 1 --stage emb_interp --K 16 --tag split_interp16 ) > logs_split/eval_b1.log 2>&1 &
     ( run 2 --stage roll --feedback soft --tag split_soft; run 2 --stage emb_interp --K 32 --tag split_interp32 ) > logs_split/eval_b2.log 2>&1 &
@@ -74,7 +75,8 @@ case "${1:-}" in
     $PY repro/split_eval.py --collect "split_*"
     ;;
   eval_codec|eval_codec2)
-    run() { CUDA_VISIBLE_DEVICES=$1 $PY -u repro/split_eval.py "${@:2}" --n $N; }
+    # 1 つの条件が失敗しても、同じ GPU の残りの条件は続ける(12/22)
+    run() { CUDA_VISIBLE_DEVICES=$1 $PY -u repro/split_eval.py "${@:2}" --n $N || echo "[launch] 失敗:${*:2}"; }
     names=(k8_recon k16_recon k32_recon k16_both k16_distill)
     for name in "${names[@]}"; do ls runs_split2/$name/codec_best.pt runs_split2/$name/mean_packet.pt; done
     # 5 本の codec を 4 枚の GPU に:GPU 3 は k16_both の後に k16_distill

@@ -61,9 +61,11 @@ def norm_ans(x):
     x = str(x).strip().lower().replace(",", "").replace("$", "")
     try:
         f = float(x)
-        return str(int(f)) if f == int(f) else str(f)
     except ValueError:
         return x
+    if not math.isfinite(f):  # 「inf」「nan」「1e999」など(12/22:整数に直すところで止まった)
+        return x
+    return str(int(f)) if f.is_integer() else str(f)
 
 
 def mcnemar(a, b):

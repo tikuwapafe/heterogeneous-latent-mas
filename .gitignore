@@ -66,3 +66,7 @@ scripts/squash*
 data/gsm8k_split/
 runs_split/
 logs_split/
+
+# Original VW codec x soft rollout (12/24)
+runs_vwsoft/
+logs_vwsoft/

@@ -54,6 +54,31 @@ MESSAGES = {
     "upper": "THE OTHER PANELIST'S PRIVATE NOTES (put on the table):\n{notes}",
 }
 
+# ---- 点数版(tally、12/23)。手がかりの文を数えさせず、受け手には点数を渡す。推薦の意味も明記する。
+# notes 版では「2 人の手がかりを合わせて選べ」と言いながら相手の手がかりを見せておらず、思考ありの受け手が
+# 「相手のメモがない」と繰り返して 2,048 トークンで終わらなかった(180 問中 179 問)。同点型(tie)だけで使う
+SYSTEM_TALLY = (
+    "You are panelist 2 of 2 on a hiring panel. Each panelist found positive findings about the candidates. "
+    "A candidate's total is the number of findings you have plus the number the other panelist has. "
+    "The strongest candidate is the one with the highest total."
+)
+RECEIVER_TALLY = """{question}
+
+YOUR FINDINGS:
+{notes}
+
+{message}
+
+Which candidate has the highest total?
+
+{fmt}"""
+RULE = "Every candidate named in the other panelist's message has {n} positive findings from the other panelist."
+MESSAGES_TALLY = {
+    "hard": RULE + "\nThe other panelist's message: {x}",
+    "both": RULE + "\nThe other panelist's message: {x} or {y}",
+    "upper": "THE OTHER PANELIST'S FINDINGS:\n{notes}",
+}
+
 
 # ---------------------------------------------------------------- 問題
 
@@ -139,6 +164,25 @@ def receiver_messages(it, cond, count, x=None):
                               fmt=answer_format(it["names"], count))
 
 
+def fmt_tally(count, names):
+    return "\n".join(f"  {n}: {count[n]}" for n in names)
+
+
+def receiver_messages_tally(it, cond, count, x=None):
+    """(system, user)。count は total(2 人の合計を書いてから答える)か none"""
+    if it["kind"] != "tie":
+        raise ValueError("点数版は同点型(tie)だけ")
+    names = it["names"]
+    msg = MESSAGES_TALLY[cond].format(n=it["sender_count"][it["top"]], x=x or it["top"], y=it["second"],
+                                      notes=fmt_tally(it["sender_count"], names))
+    fmt = answer_format(names, "none")
+    if count != "none":
+        fmt = ("Reply on exactly two lines (<n> = total):\nTOTAL: " + " ".join(f"{n}=<n>" for n in names) + "\n"
+               + fmt.split("\n")[1])
+    return SYSTEM_TALLY, RECEIVER_TALLY.format(question=question(it), notes=fmt_tally(it["receiver_count"], names),
+                                               message=msg, fmt=fmt)
+
+
 # ---------------------------------------------------------------- 答えの読み取り
 
 def parse_answer(text, names):
@@ -151,8 +195,8 @@ def parse_answer(text, names):
 
 
 def parse_count(text, names):
-    """最後の COUNT 行の数。4 人分そろわなければ None"""
-    m = re.findall(r"COUNT\s*:\s*([^\n]*)", text)
+    """最後の COUNT 行(点数版は TOTAL 行)の数。4 人分そろわなければ None"""
+    m = re.findall(r"(?:COUNT|TOTAL)\s*:\s*([^\n]*)", text)
     if not m:
         return None
     out = {}

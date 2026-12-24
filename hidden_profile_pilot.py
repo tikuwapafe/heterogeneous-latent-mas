@@ -8,6 +8,10 @@
 --stage summary   集計だけ
 
 思考は空で閉じる(--think で受け手に考えさせる)。greedy、1 問ずつ(左 padding を使わない)。1 問ごとに書き足し、同じコマンドで再開できる。
+点数版(12/23):--form tally。受け手に手がかりの文でなく点数を渡し、推薦の意味も書く(同点型だけ)。cond:
+  upper(送り手の点数を全部見せる)/ both(「Quinn or Devon」と文章で書く)/ hard(「Quinn」だけ)/
+  softNN(推薦の名前 1 トークンの位置に NN% × 1 番手 + (100-NN)% × 2 番手 の埋め込みを入れる)。soft100 は hard と同じになるはず(点検)
+
 プロンプトが同じもの(hard は 1 組の 3 問で同じ)は 1 回だけ生成して使い回す。
 
   python hidden_profile_pilot.py --stage check
@@ -19,8 +23,10 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
+import zlib
 from collections import defaultdict
 
 import hidden_profile as hp
@@ -65,14 +71,31 @@ def load_model(args):
     return model.to(dev).eval(), dev
 
 
-def generate(model, tok, dev, prompt, max_new):
+def generate(model, tok, dev, prompt, max_new, temperature=0.0, seed=0, mix=None):
+    """mix = (2 番手の名前を入れたプロンプト, 1 番手の重み)。2 つのプロンプトで違う 1 トークンの位置だけ、埋め込みを重み付き平均にする"""
     import torch
     ids = torch.tensor([tok(prompt, add_special_tokens=False)["input_ids"]], device=dev)
+    kw = dict(do_sample=False, temperature=None, top_p=None, top_k=None)
+    if temperature > 0:
+        torch.manual_seed(seed * 100003 + zlib.crc32(prompt.encode()))
+        kw = dict(do_sample=True, temperature=temperature, top_p=0.95, top_k=0)
+    kw.update(attention_mask=torch.ones_like(ids), max_new_tokens=max_new, pad_token_id=tok.pad_token_id)
     with torch.no_grad():
-        out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), max_new_tokens=max_new,
-                             do_sample=False, temperature=None, top_p=None, top_k=None,
-                             pad_token_id=tok.pad_token_id)
-    new = out[0, ids.shape[1]:]
+        if mix is None:
+            new = model.generate(input_ids=ids, **kw)[0, ids.shape[1]:]
+        else:
+            ids2 = torch.tensor([tok(mix[0], add_special_tokens=False)["input_ids"]], device=dev)
+            if ids2.shape != ids.shape or int((ids != ids2).sum()) != 1:
+                raise RuntimeError("推薦の名前がちょうど 1 トークンの違いになっていない")
+            emb = model.get_input_embeddings()
+            e = emb(ids).clone()
+            pos = int((ids != ids2)[0].nonzero()[0, 0])
+            w = mix[1]
+            e[0, pos] = (w * e[0, pos].float() + (1 - w) * emb(ids2)[0, pos].float()).to(e.dtype)
+            for m in (model, model.model):  # 前の問題の位置のずれを持ち越さない(split_eval.py と同じ)
+                if hasattr(m, "rope_deltas"):
+                    m.rope_deltas = None
+            new = model.generate(inputs_embeds=e, **kw)[0]
     return tok.decode(new, skip_special_tokens=True), int(new.shape[0])
 
 
@@ -129,6 +152,10 @@ def run_receiver(args, items, tok):
     prev = read_jsonl(path)
     done = {(r["id"], r["cond"], r["count"]) for r in prev}
     # 問題ごとに全条件を回すので、途中で止めても条件どうしを同じ問題で比べられる
+    tally = args.form == "tally"
+    build = hp.receiver_messages_tally if tally else hp.receiver_messages
+    if tally:
+        items = [it for it in items if it["kind"] == "tie"]
     todo = [(it, c, n) for it in items for c in args.conds.split(",") for n in args.recv_count.split(",")
             if (it["id"], c, n) not in done]
     print(f"[{tag}] 残り {len(todo)}(済み {len(done)})", flush=True)
@@ -140,19 +167,24 @@ def run_receiver(args, items, tok):
     cache, n_gen, t0 = {}, 0, time.time()
     with open(path, "a", encoding="utf-8") as f:
         for k, (it, cond, count) in enumerate(todo):
-            prompt = chat(tok, *hp.receiver_messages(it, cond, count), close)
-            if prompt not in cache:
-                cache[prompt] = generate(model, tok, dev, prompt, max_new)
+            soft = re.fullmatch(r"soft(\d+)", cond)
+            prompt = chat(tok, *build(it, "hard" if soft else cond, count), close)
+            mix = None
+            if soft:
+                mix = (chat(tok, *build(it, "hard", count, x=it["second"]), close), int(soft.group(1)) / 100)
+            key = (prompt, mix)
+            if key not in cache:
+                cache[key] = generate(model, tok, dev, prompt, max_new, args.temperature, args.gen_seed, mix)
                 n_gen += 1
-            text, n_tok = cache[prompt]
+            text, n_tok = cache[key]
             body = text.split("</think>")[-1]
             unfinished = args.think and "</think>" not in text
             pred = None if unfinished else hp.parse_answer(body, it["names"])
             got = None if unfinished else hp.parse_count(body, it["names"])
-            want = it["total"] if count == "total" else it["receiver_count"]
+            want = it["total"] if count == "total" else it["receiver_count"]  # 点数版の hard では合計は分からない(参考値)
             rec = {"id": it["id"], "base": it["base"], "kind": it["kind"], "gold_type": it["gold_type"], "cond": cond,
                    "count": count, "top": it["top"], "second": it["second"], "gold": it["gold"], "pred": pred,
-                   "ok": pred == it["gold"], "count_pred": got, "count_ok": got == want, "gen_tokens": n_tok,
+                   "ok": pred == it["gold"], "count_pred": got, "count_ok": got == want, "gen_tokens": n_tok, "unfinished": unfinished,
                    "text": text}
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             f.flush()
@@ -167,6 +199,13 @@ def run_receiver(args, items, tok):
 def mean(x):
     x = list(x)
     return sum(x) / len(x) if x else float("nan")
+
+
+def rank(cond):
+    """表に並べる順:upper、both・second、hard、soft100 → soft0"""
+    if cond.startswith("soft"):
+        return 1000 - int(cond[4:])
+    return {"upper": 0, "both": 1, "second": 1, "hard": 2}.get(cond, 9)
 
 
 def summary(args):
@@ -207,8 +246,7 @@ def summary(args):
         g = defaultdict(list)
         for r in rows:
             g[(r["cond"], r["count"], r["kind"], r["gold_type"])].append(r)
-        order = {"upper": 0, "second": 1, "hard": 2}
-        for key in sorted(g, key=lambda x: (order.get(x[0], 9),) + x[1:]):
+        for key in sorted(g, key=lambda x: (x[2], x[1], x[3], rank(x[0]))):
             rs = g[key]
             t = mean(r["pred"] == r["top"] for r in rs)
             s2 = mean(r["pred"] == r["second"] for r in rs)
@@ -218,10 +256,30 @@ def summary(args):
                          f"{t:.1%} | {s2:.1%} | {max(0.0, 1 - t - s2 - no):.1%} | {no:.1%} |")
         lines.append("")
         for count in sorted({r["count"] for r in rows}):
-            up = [r for r in rows if r["cond"] == "upper" and r["count"] == count]
+            up = [r for r in rows if r["cond"] == "upper" and r["count"] == count and r["gold_type"] == "flip"]
             if up:
                 a = mean(r["ok"] for r in up)
-                lines.append(f"upper(COUNT = {count})の全体 {a:.1%}({len(up)} 問)。目安の 80% {'以上' if a >= 0.8 else 'に届かない'}")
+                lines.append(f"upper・flip(COUNT = {count}){a:.1%}({len(up)} 問)。目安の 80% {'以上' if a >= 0.8 else 'に届かない'}")
+        # 両方正解 = 同じ組・同じ 2 番手の flip と stay がどちらも正解。1 番手だけ読む受け手は flip を、2 番手だけ読む受け手は
+        # stay を落とすので、両方の名前を読めたときだけ高くなる
+        pair = defaultdict(dict)
+        for r in rows:
+            pair[(r["cond"], r["count"], r["kind"], r["id"].rsplit("_", 1)[0])][r["gold_type"]] = r["ok"]
+        g2 = defaultdict(list)
+        for k, v in pair.items():
+            if len(v) == 2:
+                g2[k[:3]].append(all(v.values()))
+        if g2:
+            lines += ["| 条件 | COUNT | 型 | 組 | 両方正解(flip と stay) |", "|" + " --- |" * 5]
+            for k in sorted(g2, key=lambda x: (x[2], x[1], rank(x[0]))):
+                lines.append(f"| {k[0]} | {k[1]} | {k[2]} | {len(g2[k])} | {mean(g2[k]):.1%} |")
+            lines.append("")
+        if any("unfinished" in r for r in rows):
+            lines.append(f"思考が終わらなかった:{sum(bool(r.get('unfinished')) for r in rows)} / {len(rows)}")
+        a, b = ({(r["id"], r["count"]): r["text"] for r in rows if r["cond"] == c} for c in ("hard", "soft100"))
+        both = set(a) & set(b)
+        if both:
+            lines.append(f"点検:hard と soft100 の応答が同じ {sum(a[k] == b[k] for k in both)} / {len(both)}")
         lines.append("")
     if not lines:
         sys.exit(f"{args.out} に結果がない")
@@ -239,16 +297,26 @@ def main():
     ap.add_argument("--n_base", type=int, default=20, help="型ごとの組の数。受け手の問題は 2 型 × 組 × 3 × 2(flip・stay)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--sender_count", default="own,none")
-    ap.add_argument("--conds", default="upper,hard,second")
-    ap.add_argument("--recv_count", default="own,total")
+    ap.add_argument("--form", default="notes", choices=["notes", "tally"], help="tally = 点数版(同点型だけ)")
+    ap.add_argument("--conds", default="", help="既定は notes:upper,hard,second、tally:upper,both,hard")
+    ap.add_argument("--recv_count", default="", help="既定は notes:own,total、tally:total,none")
+    ap.add_argument("--temperature", type=float, default=0.0, help="受け手の生成。0 = greedy、0 より大きいと top_p 0.95")
+    ap.add_argument("--gen_seed", type=int, default=0)
     ap.add_argument("--max_new_tokens", type=int, default=64)
     ap.add_argument("--think", action="store_true", help="受け手に思考させる(結果は receiver_think.jsonl)")
     ap.add_argument("--think_tokens", type=int, default=2048)
     ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"])
     args = ap.parse_args()
-    for v, ok in ((args.sender_count, {"own", "none"}), (args.recv_count, {"own", "total", "none"}),
-                  (args.conds, set(hp.MESSAGES))):
-        if not set(v.split(",")) <= ok:
+    tally = args.form == "tally"
+    args.conds = args.conds or ("upper,both,hard" if tally else "upper,hard,second")
+    args.recv_count = args.recv_count or ("total,none" if tally else "own,total")
+    if tally and args.out == ap.get_default("out"):
+        args.out = "analysis/hidden_profile_tally"
+    conds = [c for c in args.conds.split(",") if not (tally and re.fullmatch(r"soft(100|\d{1,2})", c))]
+    for v, ok in ((args.sender_count.split(","), {"own", "none"}),
+                  (args.recv_count.split(","), {"total", "none"} if tally else {"own", "total", "none"}),
+                  (conds, set(hp.MESSAGES_TALLY if tally else hp.MESSAGES))):
+        if not set(v) <= ok:
             sys.exit(f"{v} は使えない。選べるもの:{sorted(ok)}")
 
     if args.stage == "summary":
@@ -260,6 +328,11 @@ def main():
     items = hp.make_items(args.n_base, args.seed, names)
     if args.stage == "check":
         thinking = "thinking" in args.model.lower()
+        if tally:
+            it = next(i for i in items if i["kind"] == "tie")
+            for c in hp.MESSAGES_TALLY:
+                print(f"\n=== 受け手 {c}(正解 {it['gold']})\n" + chat(tok, *hp.receiver_messages_tally(it, c, "total"), thinking))
+            return
         it = items[0]
         print(f"受け手の問題 {len(items)}、送り手の問題 {len({i['sender_id'] for i in items})}\n合計点 {it['total']}、正解 {it['gold']}")
         print("\n=== 送り手\n" + chat(tok, *hp.sender_messages(it, "own"), thinking))
@@ -269,6 +342,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     cfg = {k: getattr(args, k, None) for k in KEYS[:-1]}
     cfg["names"] = names
+    cfg.update({k: getattr(args, k) for k in ("form", "temperature", "gen_seed") if getattr(args, k) != ap.get_default(k)})
     cfg_path = os.path.join(args.out, "config.json")
     if os.path.exists(cfg_path):
         old = json.load(open(cfg_path))

@@ -12,6 +12,8 @@
   upper(送り手の点数を全部見せる)/ both(「Quinn or Devon」と文章で書く)/ hard(「Quinn」だけ)/
   softNN(推薦の名前 1 トークンの位置に NN% × 1 番手 + (100-NN)% × 2 番手 の埋め込みを入れる)。soft100 は hard と同じになるはず(点検)
 
+点数版 2(12/24):--form score。どのメッセージでも最高点が 1 人に決まる(tally の修正版、結果の読み方は hidden_profile.py の SCORE_OWN)
+
 プロンプトが同じもの(hard は 1 組の 3 問で同じ)は 1 回だけ生成して使い回す。
 
   python hidden_profile_pilot.py --stage check
@@ -152,8 +154,9 @@ def run_receiver(args, items, tok):
     prev = read_jsonl(path)
     done = {(r["id"], r["cond"], r["count"]) for r in prev}
     # 問題ごとに全条件を回すので、途中で止めても条件どうしを同じ問題で比べられる
-    tally = args.form == "tally"
-    build = hp.receiver_messages_tally if tally else hp.receiver_messages
+    tally = args.form != "notes"
+    build = {"notes": hp.receiver_messages, "tally": hp.receiver_messages_tally,
+             "score": hp.receiver_messages_score}[args.form]
     if tally:
         items = [it for it in items if it["kind"] == "tie"]
     todo = [(it, c, n) for it in items for c in args.conds.split(",") for n in args.recv_count.split(",")
@@ -181,6 +184,8 @@ def run_receiver(args, items, tok):
             unfinished = args.think and "</think>" not in text
             pred = None if unfinished else hp.parse_answer(body, it["names"])
             got = None if unfinished else hp.parse_count(body, it["names"])
+            if args.form == "score":
+                it = dict(it, total=hp.score_total(it, (it["top"], it["second"])))
             want = it["total"] if count == "total" else it["receiver_count"]  # 点数版の hard では合計は分からない(参考値)
             rec = {"id": it["id"], "base": it["base"], "kind": it["kind"], "gold_type": it["gold_type"], "cond": cond,
                    "count": count, "top": it["top"], "second": it["second"], "gold": it["gold"], "pred": pred,
@@ -210,6 +215,8 @@ def rank(cond):
 
 def summary(args):
     lines = []
+    outs = args.out.split(",")  # GPU ごとに分けた結果は「a,b,c」でまとめて集計できる(summary.md は最初の場所に書く)
+    args.out = outs[0]
     rows = read_jsonl(os.path.join(args.out, "sender.jsonl"))
     if rows:
         lines += ["## 送り手:「ANSWER:」の次の名前の確率", "",
@@ -237,7 +244,7 @@ def summary(args):
         bad = [r for r in rows if not r["format_ok"]]
         lines += ["", f"COUNT・ANSWER の形式が崩れた送り手:{len(bad)} / {len(rows)}", ""]
     for tag, title in (("receiver", "受け手(思考なし)"), ("receiver_think", "受け手(思考あり)")):
-        rows = read_jsonl(os.path.join(args.out, tag + ".jsonl"))
+        rows = [r for o in outs for r in read_jsonl(os.path.join(o, tag + ".jsonl"))]
         if not rows:
             continue
         lines += [f"## {title}", "", "選んだ人の列は、1 番手 / 2 番手 / ほか 2 人 / 読み取れない、の割合", "",
@@ -297,7 +304,8 @@ def main():
     ap.add_argument("--n_base", type=int, default=20, help="型ごとの組の数。受け手の問題は 2 型 × 組 × 3 × 2(flip・stay)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--sender_count", default="own,none")
-    ap.add_argument("--form", default="notes", choices=["notes", "tally"], help="tally = 点数版(同点型だけ)")
+    ap.add_argument("--form", default="notes", choices=["notes", "tally", "score"],
+                    help="tally = 点数版、score = その修正版(どちらも同点型だけ)")
     ap.add_argument("--conds", default="", help="既定は notes:upper,hard,second、tally:upper,both,hard")
     ap.add_argument("--recv_count", default="", help="既定は notes:own,total、tally:total,none")
     ap.add_argument("--temperature", type=float, default=0.0, help="受け手の生成。0 = greedy、0 より大きいと top_p 0.95")
@@ -307,11 +315,11 @@ def main():
     ap.add_argument("--think_tokens", type=int, default=2048)
     ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"])
     args = ap.parse_args()
-    tally = args.form == "tally"
+    tally = args.form != "notes"
     args.conds = args.conds or ("upper,both,hard" if tally else "upper,hard,second")
     args.recv_count = args.recv_count or ("total,none" if tally else "own,total")
     if tally and args.out == ap.get_default("out"):
-        args.out = "analysis/hidden_profile_tally"
+        args.out = "analysis/hidden_profile_" + args.form
     conds = [c for c in args.conds.split(",") if not (tally and re.fullmatch(r"soft(100|\d{1,2})", c))]
     for v, ok in ((args.sender_count.split(","), {"own", "none"}),
                   (args.recv_count.split(","), {"total", "none"} if tally else {"own", "total", "none"}),
@@ -330,8 +338,9 @@ def main():
         thinking = "thinking" in args.model.lower()
         if tally:
             it = next(i for i in items if i["kind"] == "tie")
+            build = hp.receiver_messages_score if args.form == "score" else hp.receiver_messages_tally
             for c in hp.MESSAGES_TALLY:
-                print(f"\n=== 受け手 {c}(正解 {it['gold']})\n" + chat(tok, *hp.receiver_messages_tally(it, c, "total"), thinking))
+                print(f"\n=== 受け手 {c}(正解 {it['gold']})\n" + chat(tok, *build(it, c, "total"), thinking))
             return
         it = items[0]
         print(f"受け手の問題 {len(items)}、送り手の問題 {len({i['sender_id'] for i in items})}\n合計点 {it['total']}、正解 {it['gold']}")

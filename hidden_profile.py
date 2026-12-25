@@ -79,6 +79,21 @@ MESSAGES_TALLY = {
     "upper": "THE OTHER PANELIST'S FINDINGS:\n{notes}",
 }
 
+# ---- 点数版 2(score、12/24)。tally の 2 つの欠点を直した:
+#  (1) stay は受け手の点数だけで 1 番手が選べた(soft0 でも 98〜100% 正解)ので、「両方正解」が両方を読んだ証拠にならなかった
+#  (2) hard の flip は 4 人が 2 点で並び、名前のない候補の点も書いていなかったので、思考ありの受け手が終わらなかった
+# どのメッセージでも最高点が 1 人に決まるようにし、名前のない候補は 0 点と書く。名前の人に 2 点を足した合計(1 番手/2 番手/ほか):
+#   受け手の点数 flip 1/2/2・stay 2/1/1
+#   1 番手だけ読む flip 3/2/2(誤)・stay 4/1/1(正)、2 番手だけ flip 1/4/2(正)・stay 2/3/1(誤)、両方 flip 3/4/2(正)・stay 4/3/1(正)
+SCORE_OWN = {"flip": (1, 2), "stay": (2, 1)}  # (1 番手, ほかの 3 人)
+RULE_SCORE = ("Every candidate named in the other panelist's message has 2 positive findings from the other panelist. "
+              "Every candidate not named there has 0.")
+MESSAGES_SCORE = {
+    "hard": RULE_SCORE + "\nThe other panelist's message: {x}",
+    "both": RULE_SCORE + "\nThe other panelist's message: {x} and {y}",
+    "upper": "THE OTHER PANELIST'S FINDINGS:\n{notes}",
+}
+
 
 # ---------------------------------------------------------------- 問題
 
@@ -168,12 +183,24 @@ def fmt_tally(count, names):
     return "\n".join(f"  {n}: {count[n]}" for n in names)
 
 
-def receiver_messages_tally(it, cond, count, x=None):
+def score_total(it, named):
+    """点数版 2 で、named の人に 2 点を足した合計"""
+    top, rest = SCORE_OWN[it["gold_type"]]
+    return {n: (top if n == it["top"] else rest) + (2 if n in named else 0) for n in it["names"]}
+
+
+def receiver_messages_score(it, cond, count, x=None):
+    """(system, user)。点数版 2。count は total か none"""
+    it = dict(it, receiver_count=score_total(it, ()))
+    return receiver_messages_tally(it, cond, count, x, MESSAGES_SCORE)
+
+
+def receiver_messages_tally(it, cond, count, x=None, messages=MESSAGES_TALLY):
     """(system, user)。count は total(2 人の合計を書いてから答える)か none"""
     if it["kind"] != "tie":
         raise ValueError("点数版は同点型(tie)だけ")
     names = it["names"]
-    msg = MESSAGES_TALLY[cond].format(n=it["sender_count"][it["top"]], x=x or it["top"], y=it["second"],
+    msg = messages[cond].format(n=it["sender_count"][it["top"]], x=x or it["top"], y=it["second"],
                                       notes=fmt_tally(it["sender_count"], names))
     fmt = answer_format(names, "none")
     if count != "none":

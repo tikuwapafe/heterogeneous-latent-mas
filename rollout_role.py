@@ -16,6 +16,8 @@
      --steps    先頭の何 step を渡すか(0 = 全部)。rollout は 1 本を使い回し、先頭だけを切り出す
      --cond     self / shuf(別の問題の rollout、Sattolo)/ zero(何も渡さない。--sender は不要)
      乱数は問題ごとに固定(seed と問題の番号だけで決まる)ので、止めて再開しても同じ結果になる
+  entropy  保存した h から、Single-threaded(arXiv 2508.03440)の公式コードと同じエントロピーを計算し直す(rollout はしない)
+           softmax(logits / 0.6) の全語彙のエントロピー ÷ log(語彙数)。send/<名前>/entropy_norm.pt に保存し、summary が読む
   summary  送り手と受け手の一覧を出す
 
 保存先:--root(既定 repro_runs/role)の下の send/<送り手の名前>/ と recv/<受け手の名前>/。どちらも途中から再開できる
@@ -426,12 +428,90 @@ def table(head, rows):
     print()
 
 
+ENT_T = 0.6  # Single-threaded の実行スクリプトの温度
+
+
+@torch.no_grad()
+def cmd_entropy(a):
+    """保存した最終層の状態から、温度 ENT_T・全語彙・log(語彙数)で割ったエントロピーを step ごとに出す"""
+    m = None
+    for d in sorted(glob.glob(os.path.join(a.root, "send", "*", ""))):
+        name, path = os.path.basename(d[:-1]), os.path.join(d, "entropy_norm.pt")
+        old = torch.load(path, map_location="cpu") if os.path.exists(path) else {}
+        keys = [r["key"] for r in read_jsonl(os.path.join(d, "send.jsonl")) if r["key"] not in old]
+        if not keys:
+            print(f"[entropy] {name}:済み {len(old)} 問", flush=True)
+            continue
+        cfg = json.load(open(os.path.join(d, "config.json"), encoding="utf-8"))
+        if cfg["model"] != a.model:
+            sys.exit(f"{name} のモデルは {cfg['model']}。--model を合わせてください")
+        m = m or load_model(a)
+        gaps = []
+        for k in keys:
+            x = torch.load(os.path.join(d, k + ".pt"), map_location="cpu")
+            if not len(x["ids"]):
+                old[k] = torch.zeros(0)
+                continue
+            out = []
+            for i in range(0, len(x["h"]), 128):
+                l = m.head(x["h"][i:i + 128].to(m.dev, m.dtype).unsqueeze(1))[:, 0].float()
+                p1, p = torch.log_softmax(l, -1), torch.log_softmax(l / ENT_T, -1)
+                gaps.append((-(p1.exp() * p1).sum(-1).cpu() - x["entropy"][i:i + 128].float()).abs())
+                out.append((-(p.exp() * p).sum(-1) / math.log(l.shape[-1])).cpu())
+            old[k] = torch.cat(out)
+        torch.save(old, path + ".tmp")
+        os.replace(path + ".tmp", path)
+        g = torch.cat(gaps) if gaps else torch.zeros(1)
+        print(f"[entropy] {name}:{len(keys)} 問を計算。点検:温度 1 で計算し直した値と保存した値の差 平均 {g.mean():.1e} 最大 {g.max():.1e}"
+              + ("" if g.mean() < 0.02 else "  ← 差が大きい。使わずに確認してください"), flush=True)
+    print("[entropy] all done", flush=True)
+
+
+PREFIX = [32, 64, 128, 256, 512, 1024]
+
+
+def prefix_rouge(A, B, L):
+    """両方が L step 以上ある問題だけ、先頭 L step どうしの ROUGE-L。長さが同じなので F1 = 再現率 = 適合率"""
+    v = [rouge_l(p[:L], q[:L]) for p, q in zip(A, B) if len(p) >= L and len(q) >= L]
+    return f"{sum(v) / len(v):.3f} ({len(v)})" if v else "-"
+
+
+LONG = "(切らない)"
+
+
+def cut_sender(rec, x, cap, tok):
+    """送り手の記録と rollout を先頭 cap step にそろえる(上限 cap で作ったときと同じ値になる)"""
+    if len(x["ids"]) <= cap and (x["ended"] or len(x["ids"]) < cap):
+        return rec, x
+    y = {k: v[:cap] if torch.is_tensor(v) and v.dim() else v for k, v in x.items()}
+    y.update(ended=False, t_total=float(x["t"][cap - 1]) if len(x["ids"]) > cap else x["t_total"])
+    tops = y["ids"].tolist()
+    text = tok.decode(tops, skip_special_tokens=False)
+    pred, ok = grade(text.split("</think>")[-1], rec["gold"]) if "</think>" in text else (None, False)
+    return {**rec, "steps": len(tops), "ended": False, "t_sender": round(y["t_total"], 3), "text": text, "prediction": pred, "ok": ok,
+            "thought_done": "</think>" in text, "looped": looped(tops), "pmax_mean": y["pmax"].float().mean().item(),
+            "pmax_lt09": (y["pmax"] < 0.9).float().mean().item(), "entropy_mean": y["entropy"].float().mean().item()}, y
+
+
 def cmd_summary(a):
     sd = {}
     for p in sorted(glob.glob(os.path.join(a.root, "send", "*", "send.jsonl"))):
         sd[os.path.basename(os.path.dirname(p))] = {r["key"]: r for r in read_jsonl(p)}
     ids = {n: {k: torch.load(os.path.join(a.root, "send", n, k + ".pt"), map_location="cpu") for k in d} for n, d in sd.items()} \
         if a.detail else {}
+    if a.cap and a.detail:
+        from transformers import AutoTokenizer
+        for n in [n for n in sd if n.startswith("solve_") and any(len(x["ids"]) > a.cap for x in ids[n].values())]:
+            tok = AutoTokenizer.from_pretrained(json.load(open(os.path.join(a.root, "send", n, "config.json"), encoding="utf-8"))["model"])
+            sd[n + LONG], ids[n + LONG] = sd[n], ids[n]
+            z = {k: cut_sender(r, ids[n][k], a.cap, tok) for k, r in sd[n].items()}
+            sd[n], ids[n] = {k: v[0] for k, v in z.items()}, {k: v[1] for k, v in z.items()}
+    ent = {}
+    for n in ids:
+        p = os.path.join(a.root, "send", n.replace(LONG, ""), "entropy_norm.pt")
+        if os.path.exists(p):
+            e = torch.load(p, map_location="cpu")
+            ent[n] = {k: e[k][:len(x["ids"])] for k, x in ids[n].items() if k in e and len(x["ids"])}
     mean = lambda xs: sum(xs) / len(xs) if xs else float("nan")  # noqa: E731
     for pr in ("solve", "copy"):
         names = [n for n in sd if n.startswith(pr + "_") and sd[n]]
@@ -464,7 +544,7 @@ def cmd_summary(a):
                     pm = torch.cat(pm) if pm else torch.zeros(0)
                     r.append(f"{pm.mean():.3f} / {100 * (pm < 0.9).float().mean():.1f}" if len(pm) else "-")
                 h = f"{pr}_hard"
-                if h in ids and n != h:
+                if h in ids and n != h and not n.endswith(LONG):
                     ks = [k for k in ids[n] if k in ids[h]]
                     A, B = [ids[n][k]["ids"].tolist() for k in ks], [ids[h][k]["ids"].tolist() for k in ks]
                     first = [next((i for i, (x, y) in enumerate(zip(p, q)) if x != y), min(len(p), len(q))) for p, q in zip(A, B)]
@@ -474,6 +554,27 @@ def cmd_summary(a):
                 rows.append(r)
             print("最大確率の平均 / 0.9 未満の step の%(step の区間ごと)と、hard の文章との近さ\n")
             table(["送り手", "0–80", "80–256", "256–1024", "1024–", "hard との ROUGE-L", "hard と初めて分かれる step(中央値)"], rows)
+            h = f"{pr}_hard"
+            rows = []
+            for n in names:
+                if h in ids and n != h and not n.endswith(LONG):
+                    ks = [k for k in ids[n] if k in ids[h]]
+                    A, B = [ids[n][k]["ids"].tolist() for k in ks], [ids[h][k]["ids"].tolist() for k in ks]
+                    rows.append([n] + [prefix_rouge(A, B, L) for L in PREFIX])
+            if rows:
+                print("先頭 L step どうしの hard との ROUGE-L(かっこ内は両方が L step 以上ある問題数)\n")
+                table(["送り手"] + [f"L={L}" for L in PREFIX], rows)
+            rows = []
+            for n in [n for n in names if ent.get(n)]:
+                v = list(ent[n].values())
+                row = [n, len(v), f"{mean([x.mean().item() for x in v]):.4f}"]
+                for lo, hi in zip([0] + CUTS, CUTS + [10 ** 9]):
+                    c = torch.cat([x[lo:hi] for x in v])
+                    row.append(f"{c.mean():.4f}" if len(c) else "-")
+                rows.append(row)
+            if rows:
+                print(f"正規化エントロピー(温度 {ENT_T}・全語彙・÷ log(語彙数)。問題ごとの平均の平均と、step の区間ごと)\n")
+                table(["送り手", "問題数", "平均", "0–80", "80–256", "256–1024", "1024–"], rows)
     rows = []
     for p in sorted(glob.glob(os.path.join(a.root, "recv", "*", "preds.jsonl"))):
         v = read_jsonl(p)
@@ -518,14 +619,16 @@ def main():
     r.add_argument("--temperature", type=float, default=0.6)
     r.add_argument("--top_p", type=float, default=0.95)
     r.add_argument("--max_new_tokens", type=int, default=2048)
+    sub.add_parser("entropy", parents=[com])
     u = sub.add_parser("summary", parents=[com])
     u.add_argument("--detail", type=int, default=1, help="1 = 保存した .pt も読んで、区間ごとの確率と hard との近さを出す")
+    u.add_argument("--cap", type=int, default=0, help="「考える」の送り手を先頭 cap step にそろえて比べる(0 = そのまま)")
     a = ap.parse_args()
     if a.cmd == "send" and a.feedback == "soft" and (a.temp <= 0 or a.topn < 0):
         sys.exit("--temp は正、--topn は 0 以上")
     if a.cmd == "send" and a.feedback != "soft":
         a.temp, a.topn = 1.0, 0  # 使わない
-    {"send": cmd_send, "recv": cmd_recv, "summary": cmd_summary}[a.cmd](a)
+    {"send": cmd_send, "recv": cmd_recv, "entropy": cmd_entropy, "summary": cmd_summary}[a.cmd](a)
 
 
 if __name__ == "__main__":

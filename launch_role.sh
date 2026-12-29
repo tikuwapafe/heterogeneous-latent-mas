@@ -3,6 +3,9 @@
 #   bash launch_role.sh smoke     # 2 問・64 step で全経路が動くか(GPU 1 枚、順に)
 #   bash launch_role.sh pilot     # 20 問の試行(GPU 4 枚に分けて裏で動く)
 #   bash launch_role.sh summary   # 試行の一覧
+#   CAP=1024 bash launch_role.sh main      # 本番(200 問)。CAP は 1024 か 2048。進み具合は logs_role/main.log
+#   CAP=1024 bash launch_role.sh main_sum  # 本番の一覧
+#   bash launch_role.sh ent / CAP=1024 bash launch_role.sh main_ent   # 正規化エントロピーを後から計算(GPU 1 枚)。一覧の前に
 # 環境変数:GPUS(既定 "0 1 2 3")、N(試行の問題数、既定 20)、EXTRA(全コマンドに足す引数)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -57,6 +60,21 @@ case "${1:-}" in
     $PY $R summary --root repro_runs/role_pilot
     grep -h "失敗\|Error" logs_role/pilot_*.log || true
     ;;
+  main)
+    trap '' HUP
+    [ "${CAP:-}" = 1024 ] || [ "${CAP:-}" = 2048 ] || { echo "CAP=1024 か CAP=2048 を付けてください"; exit 1; }
+    nohup $PY -u role_main.py --cap "$CAP" --n "${N:-200}" --gpus "${G[*]}" --extra "$EXTRA" >> logs_role/main.log 2>&1 &
+    echo "開始しました。進み具合:tail logs_role/main.log"
+    ;;
+  ent)
+    CUDA_VISIBLE_DEVICES=${G[0]} $PY -u $R entropy --root repro_runs/role_pilot $EXTRA
+    ;;
+  main_ent)
+    CUDA_VISIBLE_DEVICES=${G[0]} $PY -u $R entropy --root "repro_runs/role_main_cap${CAP:?CAP=1024 か CAP=2048 を付けてください}" $EXTRA
+    ;;
+  main_sum)
+    $PY $R summary --root "repro_runs/role_main_cap${CAP:?CAP=1024 か CAP=2048 を付けてください}" --cap "$CAP"
+    ;;
   *)
-    sed -n 2,6p "$0"; exit 1 ;;
+    sed -n 2,9p "$0"; exit 1 ;;
 esac

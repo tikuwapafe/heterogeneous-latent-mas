@@ -214,6 +214,12 @@ def message_vectors(m, rec, feedback, steps):
     return rec["fed"][:n].to(m.dev).float()
 
 
+def broken(r):
+    """受け手の文章が崩れている = 20 語未満で終わった、または終わりの 64 単語に違う単語が 12 種類以下(短い文では 1/3 以下)"""
+    w = r["llm_resp"].split()[-64:]
+    return r["gen_tokens"] < 20 or (len(w) >= 10 and len(set(w)) <= min(12, len(w) / 3))
+
+
 def looped(ids, w=64, kinds=12):
     """終わりの w 語に、違う語が kinds 種類以下しかない = 繰り返しに崩れている"""
     return len(ids) >= w and len(set(ids[-w:])) <= kinds
@@ -477,13 +483,14 @@ def cmd_summary(a):
         lo, hi = wilson(k, n)
         name = os.path.basename(os.path.dirname(p))
         rows.append([name, n, pct(k / n), f"{pct(lo)}–{pct(hi)}", pct(mean([r["thought_done"] for r in v])),
+                     pct(mean(["####" in r["llm_resp"] for r in v])), pct(mean([broken(r) for r in v])),
                      int(stat.median(r["n_vectors"] for r in v)), int(stat.median(r["gen_tokens"] for r in v)),
                      f"{mean([r['t_sender'] for r in v]):.1f}", f"{mean([r['t_receiver'] for r in v]):.1f}",
                      f"{mean([r['t_sender'] + r['t_receiver'] for r in v]):.1f}",
                      pct(mean([r["donor_match"] for r in v])) if name.endswith("__shuf") else "-"])
     if rows:
         print("## 受け手(q = 問題文あり、noq = 問題文なし)\n")
-        table(["条件", "問題数", "正答%", "95% 区間", "考え終われた%", "渡した本数(中央値)", "生成(中央値)", "送り手 秒", "受け手 秒",
+        table(["条件", "問題数", "正答%", "95% 区間", "</think> あり%", "#### あり%", "崩れ%", "渡した本数(中央値)", "生成(中央値)", "送り手 秒", "受け手 秒",
                "合計 秒", "渡した問題の答えと一致%"], rows)
 
 

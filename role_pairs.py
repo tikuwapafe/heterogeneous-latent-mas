@@ -8,6 +8,8 @@
    (通常の採点は、「####」も \\boxed もないとき最後の数字を答えとして読むので、書きかけの文章でも正解になることがある)
 2. 送り手が考え終えた問題と、終わらなかった問題に分けた正答率
 3. vw を渡した受け手の文章の例
+
+別の場所の結果も比べるとき:--extra 名前=recv のフォルダ と --pairs A:B,A:B(その組だけを出す)
 """
 import argparse
 import json
@@ -53,10 +55,13 @@ def main():
     ap.add_argument("--root", required=True)
     ap.add_argument("--cap", type=int, default=2048)
     ap.add_argument("--examples", type=int, default=3)
+    ap.add_argument("--extra", action="append", default=[], help="名前=recv/<条件> のフォルダ(何度でも)")
+    ap.add_argument("--pairs", default="", help="A:B をカンマ区切り。指定するとこの組の表だけを出す")
     a = ap.parse_args()
-    D = {}
-    for n in sorted(os.listdir(os.path.join(a.root, "recv"))):
-        D[n] = {x["problem_idx"]: {**x, "strict": strict(x)} for x in read_jsonl(os.path.join(a.root, "recv", n, "preds.jsonl"))}
+    dirs = {n: os.path.join(a.root, "recv", n) for n in sorted(os.listdir(os.path.join(a.root, "recv")))}
+    dirs.update(x.split("=", 1) for x in a.extra)
+    D = {n: {x["problem_idx"]: {**x, "strict": strict(x)} for x in read_jsonl(os.path.join(d, "preds.jsonl"))} for n, d in dirs.items()}
+    picked = [("指定した組", [tuple(x.split(":", 1)) for x in a.pairs.split(",")])] if a.pairs else groups(a.cap)
     p1 = lambda x: f"{100 * x:.1f}"  # noqa: E731
 
     print("## 正答率(採点 2 通り)\n\n| 条件 | 問題数 | 通常 | 厳しい |\n| --- | --- | --- | --- |")
@@ -64,7 +69,7 @@ def main():
         if d:
             print(f"| {n} | {len(d)} | {p1(sum(x['ok'] for x in d.values()) / len(d))} | {p1(sum(x['strict'] for x in d.values()) / len(d))} |")
 
-    for title, ps in groups(a.cap):
+    for title, ps in picked:
         print(f"\n## {title}\n\n| A | B | 問題数 | A% | B% | B − A(95% 区間) | A だけ正解 / B だけ正解 | p | 厳しい:B − A | 厳しい:p |\n"
               "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
         for A, B in ps:
@@ -83,6 +88,8 @@ def main():
             print(f"| {A} | {B} | {n} | {p1(o[0])} | {p1(o[1])} | {100 * o[2]:+.1f}({100 * (o[2] - o[3]):+.1f}〜{100 * (o[2] + o[3]):+.1f}) "
                   f"| {o[4]} / {o[5]} | {o[6]:.3g} | {100 * s[2]:+.1f} | {s[6]:.3g} |")
 
+    if a.pairs:
+        return
     print("\n## 送り手が終わったかどうかで分けた正答%(通常の採点、かっこ内は同じ問題でのメッセージなし・問題文ありの正答%)\n\n"
           "| 送り手 | 終わったか | 問題数 | 送り手自身 | 受け手 q | 受け手 noq | (q__zero) |\n| --- | --- | --- | --- | --- | --- | --- |")
     for s in (H, S06, S, S2):

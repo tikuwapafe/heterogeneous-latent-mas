@@ -17,6 +17,7 @@
            列全体を text / imgA / imgB / imgA2d / imgB2d に入れて、次の語の分布を比べる
            (2d = 位置番号を画像と同じ縦横にする。正方形に近い格子)
   summary  一覧と、先に決めた基準での判定
+  compare  テキストの位置と画像枠を、soft・hard のそれぞれで細かく比べる
   check    本番の hard と分かれた場所と、終わらなかった rollout の末尾
 
 保存先 --root(既定 repro_runs/role_image)。問題ごとに保存し、同じコマンドで続きから
@@ -359,9 +360,111 @@ def cmd_check(a):
                 print(f"  [問題 {i} の末尾] {bad[i]['text'][-300:]!r}")
 
 
+BANDS = [(0, 64), (64, 256), (256, 1024), (1024, 10 ** 9)]
+
+
+def cmd_compare(a):
+    """テキストの位置と画像枠を、soft と hard のそれぞれで細かく比べる(保存した結果だけを使う。GPU は使わない)"""
+    items = rr.load_items(a)
+    keys = [qkey(it["question"]) for it in items]
+    mean = lambda v: sum(v) / len(v) if v else float("nan")  # noqa: E731
+    med = lambda v: sorted(v)[len(v) // 2] if v else "-"  # noqa: E731
+    num = lambda v, d=4: f"{mean(v):.{d}f}" if v else "-"  # noqa: E731
+    name = lambda b: f"{b[0]}〜{b[1]}" if b[1] < 10 ** 9 else f"{b[0]}〜"  # noqa: E731
+    P, J = {}, {}
+    for p in PLACES:
+        for f in ("hard", "soft"):
+            d = os.path.join(a.root, "roll", f"{p}_{f}")
+            ok = [k for k in keys if os.path.exists(os.path.join(d, k + ".json"))]
+            J[p, f] = {k: json.load(open(os.path.join(d, k + ".json"), encoding="utf-8")) for k in ok}
+            P[p, f] = {k: torch.load(os.path.join(d, k + ".pt"), map_location="cpu") for k in ok}
+
+    print("## 1. soft の問題ごとの結果(step 数。○ 正解、△ 考え終えたが不正解、× 考え終えず、繰 繰り返し)\n")
+    mark = lambda r: f"{r['steps']} " + ("○" if r["ok"] else "△" if r["thought_done"] else "繰" if r["looped"] else "×")  # noqa: E731
+    cell = lambda p, k: mark(J[p, "soft"][k]) if k in J[p, "soft"] else "-"  # noqa: E731
+    rr.table(["問題"] + [JA[p] for p in PLACES], [[i] + [cell(p, k) for p in PLACES] for i, k in enumerate(keys)])
+
+    print("## 2. rollout の文章は、同じ戻し方のテキストの位置とどこで分かれるか\n")
+    rows = []
+    for f in ("soft", "hard"):
+        for p in PLACES[1:]:
+            z = [(P["text", f][k]["ids"].tolist(), P[p, f][k]["ids"].tolist()) for k in keys if k in P["text", f] and k in P[p, f]]
+            first = [next((j for j, (x, y) in enumerate(zip(u, v)) if x != y), min(len(u), len(v))) for u, v in z]
+            rows.append([f, JA[p], len(z), med(first), min(first) if first else "-", max(first) if first else "-"]
+                        + [num([rr.rouge_l(u[:L], v[:L]) for u, v in z if min(len(u), len(v)) >= L], 3) for L in (64, 256, 512)]
+                        + [num([rr.rouge_l(u, v) for u, v in z], 3)])
+    rr.table(["戻し方", "場所", "問題数", "最初に分かれる step:中央値", "最小", "最大", "ROUGE-L 先頭 64", "先頭 256", "先頭 512", "全体"], rows)
+
+    print("## 3. soft で実際に混ぜた重み(rollout 中。文章は場所ごとに違う。step ごとの平均)\n")
+    rows = []
+    for p in PLACES:
+        for b in BANDS:
+            w = [x["mix_w"][b[0]:b[1]].float() for x in P[p, "soft"].values() if len(x["ids"]) > b[0]]
+            if not w:
+                continue
+            n, w = len(w), torch.cat(w)
+            e = -(w * w.clamp_min(1e-12).log()).sum(-1) / math.log(TOPN)
+            rows.append([JA[p], name(b), n, len(w), f"{w[:, 0].mean():.3f}", f"{e.mean():.4f}", rr.pct((w[:, 1] == 0).float().mean().item()),
+                         f"{(w > 0).sum(-1).float().mean():.2f}"])
+    rr.table(["場所", "step", "問題数", "step 数", "1 位の語の重み", "ソフトさ(÷log 10)", "1 語だけ(= hard と同じ)の step%", "混ぜた語の数"], rows)
+
+    D = [torch.load(f, map_location="cpu") for k in keys if os.path.exists(f := os.path.join(a.root, "dist", k + ".pt"))]
+    if not D:
+        print("同じ文章を読ませた結果はまだない")
+        return
+    T = JST[0]
+    g = lambda d, r, f, x: d[f"{r}|{f}|{x}"].float()  # noqa: E731
+    sure = lambda d: g(d, "text", "hard", "pmax") >= 0.9  # noqa: E731  迷いの有無は、テキストの位置・hard の最大確率で分ける
+
+    def per(r, f, x, sel):
+        """sel に入る step の問題ごとの平均"""
+        v = [g(d, r, f, x)[sel(d)] for d in D]
+        return [x.mean().item() for x in v if len(x)]
+
+    groups = [("全部", lambda d: torch.ones_like(sure(d))), ("迷わない step(最大確率 0.9 以上)", sure), ("迷う step(0.9 未満)", lambda d: ~sure(d))]
+    groups += [(f"step {name(b)}", lambda d, b=b: (torch.arange(d["n"]) >= b[0]) & (torch.arange(d["n"]) < b[1])) for b in BANDS]
+    print(f"## 4. 同じ文章を読ませたとき、場所を変えた影響(JS は温度 {T}、最大 0.693。問題ごとの平均の平均。{len(D)} 問)\n")
+    rows = []
+    for r in READS[1:]:
+        for gn, sel in groups:
+            s, h = per(r, "soft", f"js_place_{T}", sel), per(r, "hard", f"js_place_{T}", sel)
+            rows.append([JA[r], gn, len(s), num(s), num(h), f"{sum(x > y for x, y in zip(s, h))} / {len(s)}",
+                         num([100 * x for x in per(r, "soft", "same_place", sel)], 1), num([100 * x for x in per(r, "hard", "same_place", sel)], 1)])
+    rr.table(["場所", "step の種類", "問題数", "soft:JS", "hard:JS", "soft の方が大きい問題", "soft:1 位の語の一致%", "hard:1 位の語の一致%"], rows)
+
+    print("## 5. soft と hard の差は、場所によって変わるか(同じ文章、場所ごとの JS)\n")
+    rows = []
+    for gn, sel in groups:
+        t = per("text", "soft", f"js_feed_{T}", sel)
+        v = {r: per(r, "soft", f"js_feed_{T}", sel) for r in READS}
+        rows.append([gn, len(t)] + [num(v[r]) + ("" if r == "text" else f"({sum(y > x for x, y in zip(t, v[r]))})") for r in READS])
+    rr.table(["step の種類", "問題数"] + [JA[r] + ("" if r == "text" else "(テキストより大きい問題数)") for r in READS], rows)
+
+    print("## 6. soft の次の語の分布(同じ文章)\n")
+    rows = []
+    for r in READS:
+        js = torch.cat([g(d, r, "soft", f"js_place_{T}") for d in D])
+        qs = ["-"] * 3 if r == "text" else [f"{x:.4f}" for x in torch.quantile(js, torch.tensor([0.5, 0.9, 0.99])).tolist()]
+        rows.append([JA[r], num(per(r, "soft", "pmax", groups[0][1]), 3), num(per(r, "soft", "entropy", groups[0][1]), 3)] + qs)
+    rr.table(["場所", "最大確率", "エントロピー", "テキストとの JS:中央値", "上位 10%", "上位 1%"], rows)
+
+    from collections import Counter
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(a.model)
+    for r in ("imgA", "imgB"):
+        c, m = Counter(), 0
+        for d in D:
+            x, y = d["text|soft|top"].tolist(), d[f"{r}|soft|top"].tolist()
+            ch = [(u, v) for u, v in zip(x, y) if u != v]
+            m += len(ch)
+            c.update(ch)
+        print(f"{JA[r]}:soft で 1 位の語が変わった {m} step。多い順(テキスト → {JA[r]}):"
+              + "、".join(f"{tok.decode([u])!r}→{tok.decode([v])!r} {n}" for (u, v), n in c.most_common(12)))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "summary", "check"])
+    ap.add_argument("cmd", choices=["run", "summary", "check", "compare"])
     ap.add_argument("--root", default="repro_runs/role_image")
     ap.add_argument("--main_root", default="repro_runs/role_main_cap2048", help="点検に使う本番の rollout")
     ap.add_argument("--model", default=QWEN)
@@ -371,7 +474,7 @@ def main():
     ap.add_argument("--b_norm", type=float, default=15.3, help="B の大きさの基準(画像の埋め込みの平均ノルム)")
     ap.add_argument("--shard", default="0/1")
     a = ap.parse_args()
-    {"run": cmd_run, "summary": cmd_summary, "check": cmd_check}[a.cmd](a)
+    {"run": cmd_run, "summary": cmd_summary, "check": cmd_check, "compare": cmd_compare}[a.cmd](a)
 
 
 if __name__ == "__main__":

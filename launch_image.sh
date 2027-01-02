@@ -3,6 +3,7 @@
 #   bash launch_image.sh smoke     # 2 問・32 step で全経路が動くか(GPU 1 枚、数分)
 #   bash launch_image.sh pilot     # 20 問・9 条件(GPU 4 枚に問題を分けて裏で動く)。止まっても同じコマンドで続きから
 #   bash launch_image.sh summary   # 一覧と判定(途中でも見られる)
+#   bash launch_image.sh check     # 本番の hard と分かれた場所と、終わらなかった rollout の末尾
 # 環境変数:GPUS(既定 "0 1 2 3")、FORCE=1(Pass@1 の実行中でも始める)
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -36,6 +37,9 @@ case "${1:-}" in
     $PY role_image.py summary $EXTRA
     grep -H "Error\|Killed" logs_role/image_*.log 2> /dev/null || true
     ;;
+  check)
+    $PY role_image.py check $EXTRA
+    ;;
   *)
-    sed -n 2,6p "$0"; exit 1 ;;
+    sed -n 2,7p "$0"; exit 1 ;;
 esac

@@ -17,6 +17,7 @@
            列全体を text / imgA / imgB / imgA2d / imgB2d に入れて、次の語の分布を比べる
            (2d = 位置番号を画像と同じ縦横にする。正方形に近い格子)
   summary  一覧と、先に決めた基準での判定
+  check    本番の hard と分かれた場所と、終わらなかった rollout の末尾
 
 保存先 --root(既定 repro_runs/role_image)。問題ごとに保存し、同じコマンドで続きから
   roll/<場所>_<戻すもの>/<key>.json・.pt   ids、pmax、entropy(温度 1、nat)、top_ids・top_p(上位 20 語)、
@@ -62,9 +63,7 @@ def soft_weights(logits):
 
 
 def feed_vectors(m, h, logits, feed):
-    """最終層の状態 h [N, H] と logits [N, V] → 戻すベクトル [N, H](大きくする前)と、混ぜた語・重み"""
-    if feed == "hard":
-        return m.Ew[logits.argmax(-1)], None, None
+    """soft・vw:最終層の状態 h [N, H] と logits [N, V] → 戻すベクトル [N, H](大きくする前)と、混ぜた語・重み"""
     if feed == "vw":
         h = h.float()
         return h / h.norm(dim=-1, keepdim=True).clamp_min(1e-6) * m.norm, None, None
@@ -96,12 +95,13 @@ def rollout(m, a, ids, T, place, feed):
         logits = logits_of(m, h)
         logp = torch.log_softmax(logits[0], -1)
         p = logp.exp()
+        top = int(p.topk(10).indices[0])  # rollout_role.py と同じ選び方(同点のとき、取り出す数でも選ばれる語が変わる)
         tv, ti = p.topk(20)
-        top = int(ti[0])
         if top in m.ends:
             ended = True
             break
-        x, mi, mw = feed_vectors(m, h, logits, feed)
+        # hard は記録した語そのものを戻す。bf16 の logits は 1 位が同点になりやすく、argmax と topk で選ぶ語が違うことがある
+        x, mi, mw = (m.Ew[[top]], None, None) if feed == "hard" else feed_vectors(m, h, logits, feed)
         r["ids"].append(top)
         r["pmax"].append(tv[0])
         r["entropy"].append(-(p * logp).sum())
@@ -322,9 +322,46 @@ def cmd_summary(a):
         print(f"→ 使うのは{JA[use]}。hard と soft の差は" + ("大きくなった:画像枠を主に、200 問へ" if J[use][3] else "大きくなっていない:キャッシュ案へ"))
 
 
+def period(ids, longest=600):
+    """末尾が同じ並びの繰り返しなら、その 1 周の長さ(3 周以上続くとき)。なければ 0"""
+    for p in range(1, min(longest, len(ids) // 3) + 1):
+        if ids[-p:] == ids[-2 * p:-p] == ids[-3 * p:-2 * p]:
+            return p
+    return 0
+
+
+def cmd_check(a):
+    """本番の rollout と分かれた場所、画像枠の hard・soft が終わらなかったときの末尾を出す(GPU は使わない)"""
+    items = rr.load_items(a)
+    load = lambda d, k: torch.load(os.path.join(d, k + ".pt"), map_location="cpu")  # noqa: E731
+    new, old = os.path.join(a.root, "roll", "text_hard"), os.path.join(a.main_root, "send", "solve_hard")
+    rows = []
+    for i, it in enumerate(items):
+        k = qkey(it["question"])
+        if not all(os.path.exists(os.path.join(d, k + ".pt")) for d in (new, old)):
+            continue
+        x, y = load(new, k), load(old, k)
+        u, v = x["ids"].tolist(), y["ids"].tolist()
+        s = next((j for j in range(min(len(u), len(v))) if u[j] != v[j]), min(len(u), len(v)))
+        tie = (x["top_p"][:, 0] == x["top_p"][:, 1]).nonzero()[:, 0].tolist()
+        rows.append([i, len(u), len(v), "同じ" if u == v else s, len(tie), next((t for t in tie if t <= s), "-")])
+    print("## 本番の hard との比較\n")
+    rr.table(["問題", "step(今回)", "step(本番)", "最初に違う step", "1 位が同点の step 数", "違う所より前で最初の同点"], rows)
+    print("## 末尾の繰り返し(1 周の長さ。0 = 同じ並びの繰り返しではない)\n")
+    for c in [f"{p}_{f}" for p in PLACES for f in ("hard", "soft")]:
+        fs = {i: os.path.join(a.root, "roll", c, qkey(it["question"]) + ".json") for i, it in enumerate(items)}
+        v = {i: json.load(open(f, encoding="utf-8")) for i, f in fs.items() if os.path.exists(f)}
+        bad = {i: r for i, r in v.items() if not r["ended"]}
+        pd = {i: period(load(os.path.join(a.root, "roll", c), qkey(items[i]["question"]))["ids"].tolist()) for i in bad}
+        print(f"{c}:終わらなかった {len(bad)} / {len(v)} 問、うち繰り返し {sum(x > 0 for x in pd.values())} 問  {pd}")
+        if c.startswith("imgB"):
+            for i in list(bad)[:3]:
+                print(f"  [問題 {i} の末尾] {bad[i]['text'][-300:]!r}")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "summary"])
+    ap.add_argument("cmd", choices=["run", "summary", "check"])
     ap.add_argument("--root", default="repro_runs/role_image")
     ap.add_argument("--main_root", default="repro_runs/role_main_cap2048", help="点検に使う本番の rollout")
     ap.add_argument("--model", default=QWEN)
@@ -334,7 +371,7 @@ def main():
     ap.add_argument("--b_norm", type=float, default=15.3, help="B の大きさの基準(画像の埋め込みの平均ノルム)")
     ap.add_argument("--shard", default="0/1")
     a = ap.parse_args()
-    {"run": cmd_run, "summary": cmd_summary}[a.cmd](a)
+    {"run": cmd_run, "summary": cmd_summary, "check": cmd_check}[a.cmd](a)
 
 
 if __name__ == "__main__":
